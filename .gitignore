@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+dist/
+*.log
+
+# Local secrets: never commit env files or key material.
+.env
+.env.*
+.dev.vars*
+*.pem
+*.key
