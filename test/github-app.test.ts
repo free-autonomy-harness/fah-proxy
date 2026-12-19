@@ -329,7 +329,7 @@ describe("installation id (§7.2)", () => {
     expect(String(error)).not.toContain("SECRET");
   });
 
-  it("clears the cached id on 401/404 so it is never reused", async () => {
+  it.each([401, 404])("clears the cached id on %i so it is never reused", async (status) => {
     const clock = fakeClock();
     let installationResponse = (): Response =>
       jsonResponse({ id: 99, account: { login: ORG, type: "Organization", id: 7 } });
@@ -338,8 +338,8 @@ describe("installation id (§7.2)", () => {
 
     expect(await provider.get()).toBe(99);
     clock.advance(60 * 60 * 1000); // cache expired, forced refetch
-    installationResponse = () => jsonResponse({ message: "unauthorized" }, 401);
-    await expect(provider.get()).rejects.toMatchObject({ reason: "upstream_error", upstreamStatus: 401 });
+    installationResponse = () => jsonResponse({ message: "unauthorized" }, status);
+    await expect(provider.get()).rejects.toMatchObject({ reason: "upstream_error", upstreamStatus: status });
 
     // Back inside the original cache window: without the clear the stale id
     // would be served again; with the clear a fresh request is made.
@@ -418,6 +418,8 @@ describe("installation token mint (§7.3, §7.4)", () => {
     const minted = await mintInstallationToken(mintOptions({ fetchImpl: app.fetchImpl, now: clock.now }));
     expect(minted.token).toBe("short-lived-2");
     expect(app.mintCalls()).toBe(2);
+    // The unusable first token was revoked best-effort instead of leaked.
+    expect(app.revokeCalls()).toBe(1);
   });
 
   it("fails after one retry when the token is always short-lived", async () => {
@@ -434,6 +436,7 @@ describe("installation token mint (§7.3, §7.4)", () => {
     );
     expectAppAuthError(error, "upstream_error", 201);
     expect(app.mintCalls()).toBe(2);
+    expect(app.revokeCalls()).toBe(2);
   });
 
   it.each([401, 403, 404, 422, 500])("maps a mint %i response to upstream_error without leaking the body", async (status) => {
@@ -516,7 +519,7 @@ function createProvider(
 }
 
 describe("per-request installation token (§7.3)", () => {
-  it("reuses a token only while it has more than 60 seconds left", async () => {
+  it("reuses a token only while it has at least 60 seconds left", async () => {
     const { app, provider, clock } = createProvider();
     expect(await provider.get(SECRETS_READ)).toBe(TOKEN_CANARY);
     expect(app.mintCalls()).toBe(1);
@@ -530,6 +533,14 @@ describe("per-request installation token (§7.3)", () => {
     expect(app.mintCalls()).toBe(2);
   });
 
+  it("rejects an invalid permission set before any fetch", async () => {
+    const { app, provider } = createProvider();
+    const invalid = { metadata: "read" } as unknown as InstallationPermissions;
+    const error = await provider.get(invalid).catch((caught: unknown) => caught);
+    expectAppAuthError(error, "internal_error", null);
+    expect(app.calls).toHaveLength(0);
+  });
+
   it("never shares a token between different permission sets", async () => {
     const { app, provider } = createProvider();
     await provider.get(permissionsForCapability("variables:read"));
@@ -537,7 +548,7 @@ describe("per-request installation token (§7.3)", () => {
     expect(app.mintCalls()).toBe(2);
     const bodies = app.calls.filter((call) => call.method === "POST").map((call) => JSON.parse(call.body ?? "{}"));
     expect(bodies).toEqual([
-      { permissions: { metadata: "read", actions_variables: "read" } },
+      { permissions: { metadata: "read", organization_actions_variables: "read" } },
       { permissions: { metadata: "read", organization_secrets: "write" } },
     ]);
   });
@@ -591,6 +602,28 @@ describe("per-request installation token (§7.3)", () => {
     await provider.get(SECRETS_READ);
     expect(await provider.dispose()).toEqual([{ ok: false, upstreamStatus: null }]);
     expect(failures).toEqual([{ ok: false, upstreamStatus: null }]);
+  });
+
+  it("never rejects dispose() when the revoke-failure callback throws", async () => {
+    const clock = fakeClock();
+    const app = createAppFetch({ revoke: () => jsonResponse({}, 500) }, clock);
+    const jwt = jwtProvider({ now: clock.now });
+    const provider = createInstallationTokenProvider({
+      installationIdProvider: createInstallationIdProvider({
+        org: ORG,
+        jwtProvider: jwt,
+        fetchImpl: app.fetchImpl,
+        now: clock.now,
+      }),
+      jwtProvider: jwt,
+      fetchImpl: app.fetchImpl,
+      now: clock.now,
+      onRevokeFailure: () => {
+        throw new Error("callback SECRET detail");
+      },
+    });
+    await provider.get(SECRETS_READ);
+    await expect(provider.dispose()).resolves.toEqual([{ ok: false, upstreamStatus: 500 }]);
   });
 
   it("treats a non-204 revoke response as a failure", async () => {

@@ -7,7 +7,7 @@
 //      the App JWT, account-checked against GITHUB_ORG, cached at most 1 hour.
 //   3. Installation token (§7.3): minted right before the upstream call with
 //      downscoped permissions (§7.4), no TTL parameter, kept in memory only,
-//      reused inside one request while it has >60s left, and revoked in
+//      reused inside one request while it has at least 60s left, and revoked in
 //      `dispose()` (call from `finally`).
 //
 // Nothing here logs or returns a JWT, private key or token outside the
@@ -288,7 +288,10 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
     if (expiresAtMs >= now() + TOKEN_EXPIRY_MARGIN_MS) {
       return { token: body.token, expiresAtMs };
     }
-    // Too close to expiry: treat as an error and try once more (§7.3).
+    // Too close to expiry: treat as an error and try once more (§7.3). The
+    // unusable token is revoked best-effort first - it was minted but will
+    // never be cached or returned, so it must not stay alive.
+    await revokeInstallationToken(body.token, fetchImpl);
   }
   throw new AppAuthError("upstream_error", lastStatus);
 }
@@ -328,8 +331,8 @@ export async function revokeInstallationToken(
  * Per-request installation token holder. Create ONE instance per request and
  * call `dispose()` in `finally`: it revokes every token it minted.
  *
- * Reuse is allowed only inside that request and only while the token has more
- * than 60 seconds left (§7.3); there is deliberately no cross-request cache,
+ * Reuse is allowed only inside that request and only while the token has at
+ * least 60 seconds left (§7.3); there is deliberately no cross-request cache,
  * KV, DO storage or module-level variable for tokens.
  */
 export interface InstallationTokenProvider {
@@ -394,7 +397,15 @@ export function createInstallationTokenProvider(
         tokens.delete(cacheKey);
         const outcome = await revokeInstallationToken(minted.token, fetchImpl);
         outcomes.push(outcome);
-        if (!outcome.ok) options.onRevokeFailure?.(outcome);
+        if (!outcome.ok) {
+          try {
+            options.onRevokeFailure?.(outcome);
+          } catch {
+            // A failing callback must never change the request outcome
+            // (dispose runs in `finally`); the revoke failure is already
+            // reported in `outcomes`.
+          }
+        }
       }
       return outcomes;
     },

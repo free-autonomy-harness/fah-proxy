@@ -1,25 +1,26 @@
 // Least-privilege installation-token permissions (PROXY_V1 §7.4).
 //
 // Every token carries `metadata: read` plus exactly one capability:
-//   - variables read  -> `actions_variables: read`
+//   - variables read  -> `organization_actions_variables: read`
 //   - secrets read    -> `organization_secrets: read`
 //   - secrets write   -> `organization_secrets: write`
 //
 // JSON keys were verified against GitHub's documentation on PR2 (§18.8):
 // the "Organization permissions for Variables/Secrets" sections of the
-// GitHub App permissions reference, the REST OpenAPI `app-permissions`
-// schema (`organization_secrets`), and the App-level permission name for
-// organization Actions variables (`actions_variables`). Tests pin the exact
-// objects, so a key change is a reviewable diff.
+// GitHub App permissions reference and the REST OpenAPI `app-permissions`
+// schema. `organization_actions_variables` is the ORGANIZATION "Variables"
+// permission; `actions_variables` is the repository-level one and is never
+// used here because the proxy only calls org endpoints (§10.1, §7.4, §15.1).
+// Tests pin the exact objects, so a key change is a reviewable diff.
 //
-// `actions_variables: write` is never requested in v1: variables-write
-// routes do not exist (§2.2, §10.1). `secrets: write` covers read for the
-// same resource, so a write route never adds `organization_secrets: read`
-// (§7.4).
+// `organization_actions_variables: write` is never requested in v1:
+// variables-write routes do not exist (§2.2, §10.1). `secrets: write`
+// covers read for the same resource, so a write route never adds
+// `organization_secrets: read` (§7.4).
 
 export interface InstallationPermissions {
   metadata: "read";
-  actions_variables?: "read";
+  organization_actions_variables?: "read";
   organization_secrets?: "read" | "write";
 }
 
@@ -28,7 +29,7 @@ export type RouteCapability = "variables:read" | "secrets:read" | "secrets:write
 /** Exact permission object for each capability. Frozen: callers get copies. */
 export const ROUTE_PERMISSIONS: Readonly<Record<RouteCapability, Readonly<InstallationPermissions>>> =
   Object.freeze({
-    "variables:read": Object.freeze({ metadata: "read", actions_variables: "read" }),
+    "variables:read": Object.freeze({ metadata: "read", organization_actions_variables: "read" }),
     "secrets:read": Object.freeze({ metadata: "read", organization_secrets: "read" }),
     "secrets:write": Object.freeze({ metadata: "read", organization_secrets: "write" }),
   });
@@ -40,7 +41,7 @@ export const ROUTE_PERMISSIONS: Readonly<Record<RouteCapability, Readonly<Instal
  */
 export const APP_MAX_PERMISSIONS: Readonly<InstallationPermissions> = Object.freeze({
   metadata: "read",
-  actions_variables: "read",
+  organization_actions_variables: "read",
   organization_secrets: "write",
 });
 
@@ -83,12 +84,16 @@ export function permissionsForRoute(method: string, pathname: string): Installat
   return capability === null ? null : permissionsForCapability(capability);
 }
 
-const PERMISSION_KEYS: ReadonlySet<string> = new Set(["metadata", "actions_variables", "organization_secrets"]);
+const PERMISSION_KEYS: ReadonlySet<string> = new Set([
+  "metadata",
+  "organization_actions_variables",
+  "organization_secrets",
+]);
 
 /**
  * True only for an exact least-privilege object: `metadata: read` plus
- * exactly one capability, never `actions_variables: write`, never an extra
- * key. Minting refuses anything else (fail-closed).
+ * exactly one capability, never `organization_actions_variables: write`,
+ * never an extra key. Minting refuses anything else (fail-closed).
  */
 export function isLeastPrivilegePermissions(value: unknown): value is InstallationPermissions {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -97,10 +102,10 @@ export function isLeastPrivilegePermissions(value: unknown): value is Installati
     if (!PERMISSION_KEYS.has(key)) return false;
   }
   if (record.metadata !== "read") return false;
-  const hasVariables = record.actions_variables !== undefined;
+  const hasVariables = record.organization_actions_variables !== undefined;
   const hasSecrets = record.organization_secrets !== undefined;
   if (hasVariables === hasSecrets) return false; // exactly one capability
-  if (hasVariables && record.actions_variables !== "read") return false; // never write
+  if (hasVariables && record.organization_actions_variables !== "read") return false; // never write
   if (hasSecrets && record.organization_secrets !== "read" && record.organization_secrets !== "write") {
     return false;
   }

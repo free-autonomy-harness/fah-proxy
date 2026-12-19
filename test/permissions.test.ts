@@ -15,7 +15,7 @@ describe("per-route downscope (§7.4)", () => {
   it("pins the exact permission object per capability", () => {
     expect(permissionsForCapability("variables:read")).toEqual({
       metadata: "read",
-      actions_variables: "read",
+      organization_actions_variables: "read",
     });
     expect(permissionsForCapability("secrets:read")).toEqual({
       metadata: "read",
@@ -58,9 +58,9 @@ describe("per-route downscope (§7.4)", () => {
 
   it("never asks for variables write", () => {
     for (const capability of ROUTE_CAPABILITIES) {
-      expect(permissionsForCapability(capability).actions_variables).not.toBe("write");
+      expect(permissionsForCapability(capability).organization_actions_variables).not.toBe("write");
     }
-    expect(ROUTE_PERMISSIONS["variables:read"].actions_variables).toBe("read");
+    expect(ROUTE_PERMISSIONS["variables:read"].organization_actions_variables).toBe("read");
   });
 
   it("keeps every route permission within the App's maximum", () => {
@@ -93,8 +93,9 @@ describe("least-privilege validation (§7.4)", () => {
     ["metadata only", { metadata: "read" }],
     ["metadata write", { metadata: "write", organization_secrets: "read" }],
     ["no metadata", { organization_secrets: "read" }],
-    ["variables write", { metadata: "read", actions_variables: "write" }],
-    ["variables + secrets", { metadata: "read", actions_variables: "read", organization_secrets: "read" }],
+    ["variables write", { metadata: "read", organization_actions_variables: "write" }],
+    ["repository-level variables key", { metadata: "read", actions_variables: "read" }],
+    ["variables + secrets", { metadata: "read", organization_actions_variables: "read", organization_secrets: "read" }],
     ["extra key", { metadata: "read", organization_secrets: "read", contents: "read" }],
     ["bad secrets level", { metadata: "read", organization_secrets: "admin" }],
     ["null", null],
