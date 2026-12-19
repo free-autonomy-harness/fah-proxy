@@ -194,7 +194,7 @@ describe("rate limit through the Worker (§11.1, §12)", () => {
     expect(world.ops.filter((op) => op.bucket === "auth")).toHaveLength(0);
 
     const put1 = await handleRequest(bearerRequest("/v1/actions/secrets/X", "T".repeat(20), { method: "PUT" }), env, { fetchImpl: github.fetchImpl });
-    expect(put1.status).toBe(404); // no write route in PR1, but the bucket was spent
+    expect(put1.status).toBe(403); // read-only by default, but the write bucket was spent
     const put2 = await handleRequest(bearerRequest("/v1/actions/secrets/X", "T".repeat(20), { method: "PUT" }), env, { fetchImpl: github.fetchImpl });
     expect(put2.status).toBe(429); // write bucket exhausted
     expect(world.ops.filter((op) => op.bucket === "write")).toHaveLength(2);

@@ -17,6 +17,8 @@ owner+org-admin authentication, and exactly two routes:
 | GET | `/v1/actions/variables/{name}` | owner | one variable including its value, `Cache-Control: no-store` |
 | GET | `/v1/actions/secrets` | owner | allowlisted secret names and metadata only |
 | GET | `/v1/actions/secrets/public-key` | owner | `{key_id, key}` for the browser sealed box |
+| PUT | `/v1/actions/secrets/{name}` | owner | sealed ciphertext only; requires `PROXY_READ_ONLY=false` |
+| DELETE | `/v1/actions/secrets/{name}` | owner | requires `PROXY_READ_ONLY=false`; pre-GET decides idempotency |
 
 Everything else answers `404 not_found` (after the earlier phases), and every
 route except `/health` answers `503 config_invalid` until the configuration is
@@ -35,7 +37,16 @@ with a mocked GitHub API.
 `https://api.github.com` origin, `redirect: "manual"`, 10 s timeout, 1 MiB
 response cap enforced while streaming), `src/names.ts` (decode exactly once →
 UPPERCASE → `^[A-Z][A-Z0-9_]{0,63}$` → exact allowlist) and the variables /
-secrets read handlers. Write routes do not exist yet (PR3b).
+secrets read handlers.
+
+**PR3b adds the sealed write routes** (stacked on PR3a): `PUT`/`DELETE
+/v1/actions/secrets/{name}`, enabled only by the exact `PROXY_READ_ONLY=false`.
+PUT accepts only `{encrypted_value, key_id}` (strict standard base64, duplicate
+JSON keys rejected, 16 KiB body cap), reconciles the live secret visibility with
+the configured policy (409 `policy_mismatch`), always re-reads the public key
+(409 `key_mismatch` with the current id) and never sees plaintext. The public
+key is cached in memory for at most 120 s (`PUBLIC_KEY_CACHE_SECONDS`) on GET.
+DELETE does a pre-GET so a 404 race becomes 502, never a fake 204.
 
 ## Layout
 
@@ -46,7 +57,9 @@ src/names.ts       decode once, uppercase, strict regex, exact allowlist (§6)
 src/github-app.ts  App JWT, installation id, token mint/downscope/revoke (§7)
 src/permissions.ts exact least-privilege permission object per route (§7.4)
 src/upstream.ts    fixed-origin client: manual redirects, timeout, 1 MiB cap (§11.3)
-src/routes/        read handlers for variables and secrets (§10)
+src/sealed.ts      sealed payload validation, public-key cache (§9)
+src/policy.ts      visibility / selected-repositories reconciliation (§8.3)
+src/routes/        handlers for variables and secrets, read and write (§10)
 src/cors.ts        exact-origin CORS and preflight decisions (§11.2)
 src/rate-limit.ts  HMAC client key + Durable Object fixed-window limiter (§12)
 src/router.ts      exact method+path routing (§10.1)

@@ -212,15 +212,16 @@ describe("GET /v1/actions/variables/{name} (§6.2, §10.2)", () => {
     },
   );
 
-  it("answers 404 for a secret GET by name (no such route) and for write routes in PR3a", async () => {
-    for (const [method, path] of [
-      ["GET", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
-      ["PUT", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
-      ["DELETE", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
-    ] as const) {
+  it("answers 404 for a secret GET by name and 403 read_only for writes by default", async () => {
+    const cases = [
+      ["GET", "/v1/actions/secrets/NVIDIA_API_KEY_1", 404],
+      ["PUT", "/v1/actions/secrets/NVIDIA_API_KEY_1", 403],
+      ["DELETE", "/v1/actions/secrets/NVIDIA_API_KEY_1", 403],
+    ] as const;
+    for (const [method, path, status] of cases) {
       const github = createGithubFetch();
       const response = await callRead(path, github, readEnv(), { method });
-      expect(response.status, `${method} ${path}`).toBe(404);
+      expect(response.status, `${method} ${path}`).toBe(status);
       expect(mintCalls(github)).toHaveLength(0);
     }
   });

@@ -32,6 +32,16 @@ export const ROUTES: readonly Route[] = Object.freeze([
     path: "/v1/actions/secrets/public-key",
     methods: Object.freeze(["GET"]),
   }),
+  Object.freeze({
+    id: "PUT /v1/actions/secrets/{name}",
+    path: "/v1/actions/secrets/{name}",
+    methods: Object.freeze(["PUT"]),
+  }),
+  Object.freeze({
+    id: "DELETE /v1/actions/secrets/{name}",
+    path: "/v1/actions/secrets/{name}",
+    methods: Object.freeze(["DELETE"]),
+  }),
 ]);
 
 interface CompiledRoute {
@@ -61,12 +71,23 @@ function compile(route: Route): CompiledRoute {
 
 const COMPILED: readonly CompiledRoute[] = ROUTES.map(compile);
 
-/** Exact path match, independent of method (used by OPTIONS preflight). */
+/**
+ * Exact path match, independent of method (used by OPTIONS preflight). The
+ * methods of every route sharing the path are merged: PUT and DELETE live on
+ * the same `/v1/actions/secrets/{name}` path, and a DELETE preflight must not
+ * be denied just because the PUT entry comes first.
+ */
 export function matchPath(pathname: string): Route | null {
+  let first: Route | null = null;
+  const methods = new Set<string>();
   for (const entry of COMPILED) {
-    if (entry.pattern.test(pathname)) return entry.route;
+    if (!entry.pattern.test(pathname)) continue;
+    first ??= entry.route;
+    for (const method of entry.route.methods) methods.add(method);
   }
-  return null;
+  if (first === null) return null;
+  if (methods.size === first.methods.length) return first;
+  return { id: first.id, path: first.path, methods: [...methods] };
 }
 
 /** Exact method+path match. Unknown method on a known path is still 404. */

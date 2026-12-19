@@ -9,6 +9,12 @@ describe("router (§10.1)", () => {
     expect(matchRoute("GET", "/v1/actions/variables")?.route.id).toBe("GET /v1/actions/variables");
     expect(matchRoute("GET", "/v1/actions/secrets")?.route.id).toBe("GET /v1/actions/secrets");
     expect(matchRoute("GET", "/v1/actions/secrets/public-key")?.route.id).toBe("GET /v1/actions/secrets/public-key");
+    expect(matchRoute("PUT", "/v1/actions/secrets/NVIDIA_API_KEY_1")?.route.id).toBe(
+      "PUT /v1/actions/secrets/{name}",
+    );
+    expect(matchRoute("DELETE", "/v1/actions/secrets/NVIDIA_API_KEY_1")?.route.id).toBe(
+      "DELETE /v1/actions/secrets/{name}",
+    );
   });
 
   it("captures the name segment RAW (still percent-encoded)", () => {
@@ -33,8 +39,10 @@ describe("router (§10.1)", () => {
     ["GET", "/v1/actions/variables/a/b"],
     ["GET", "/v1/actions/secrets/public-key/"],
     ["GET", "/v1/actions/secrets/NAME"], // no client GET of a secret by name in v1
-    ["PUT", "/v1/actions/secrets/NAME"], // write routes arrive in PR3b
-    ["DELETE", "/v1/actions/secrets/NAME"],
+    ["PUT", "/v1/actions/secrets"], // writes need a name segment
+    ["DELETE", "/v1/actions/secrets"],
+    ["POST", "/v1/actions/secrets/NAME"],
+    ["PATCH", "/v1/actions/secrets/NAME"],
     ["POST", "/v1/actions/variables"],
     ["GET", "/repositories"],
     ["GET", "/orgs/free-autonomy-harness/actions/secrets"],
@@ -50,7 +58,7 @@ describe("router (§10.1)", () => {
     expect(matchPath("/v1/whoami/")).toBeNull();
   });
 
-  it("exposes exactly the PR3a spec routes", () => {
+  it("exposes exactly the PR3b spec routes", () => {
     expect(ROUTES.map((route) => route.id)).toEqual([
       "GET /health",
       "GET /v1/whoami",
@@ -58,6 +66,13 @@ describe("router (§10.1)", () => {
       "GET /v1/actions/variables/{name}",
       "GET /v1/actions/secrets",
       "GET /v1/actions/secrets/public-key",
+      "PUT /v1/actions/secrets/{name}",
+      "DELETE /v1/actions/secrets/{name}",
     ]);
+  });
+
+  it("merges the methods of routes sharing a path for preflight", () => {
+    // PUT and DELETE share /v1/actions/secrets/{name}; both must be allowed.
+    expect([...(matchPath("/v1/actions/secrets/NAME")?.methods ?? [])].sort()).toEqual(["DELETE", "PUT"]);
   });
 });

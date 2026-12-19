@@ -5,10 +5,12 @@
 //   GET /health      (no config, no CORS, no rate limit, no auth)
 //   GET /v1/whoami   (owner only)
 //
-// PR3a adds the read routes (variables list/get, secrets list, public key):
-// the installation token is minted right before the upstream call with the
-// exact downscoped permissions of the route and revoked in `finally`.
-// Write routes do not exist yet (PR3b).
+// PR3a adds the read routes (variables list/get, secrets list, public key).
+// PR3b adds the sealed write routes (PUT/DELETE secret) behind the exact
+// PROXY_READ_ONLY="false" flag, with policy reconciliation and a fresh
+// public key before every PUT. The installation token is minted right
+// before the upstream call with the exact downscoped permissions of the
+// route and revoked in `finally`.
 
 import { authenticate } from "./auth";
 import { parseConfig, type Config, type Env } from "./config";
@@ -21,21 +23,21 @@ import {
 } from "./github-app";
 import { checkName } from "./names";
 import { capabilityForRoute, permissionsForCapability, type RouteCapability } from "./permissions";
-import {
-  preAuthRateLimit,
-  settleRateLimit,
-  type RateBucket,
-  type RateDecision,
-} from "./rate-limit";
+import type { PolicyConfig } from "./policy";
+import { preAuthRateLimit, settleRateLimit, type RateBucket, type RateDecision } from "./rate-limit";
 import { matchPath, matchRoute, type RouteMatch } from "./router";
-import { handleSecretsList, handlePublicKey } from "./routes/secrets-read";
-import type { ReadRouteDeps, ReadRouteResult } from "./routes/shared";
+import { handlePublicKey, handleSecretsList } from "./routes/secrets-read";
+import { handleSecretDelete, handleSecretPut, isJsonContentType, readLimitedRequestBody } from "./routes/secrets-write";
+import type { RouteDeps, RouteResult } from "./routes/shared";
 import { handleVariableGet, handleVariablesList } from "./routes/variables";
+import { parseSealedPayload, publicKeyCache, PublicKeyCache, type SealedPayload } from "./sealed";
 
 export { RateLimiter } from "./rate-limit";
 
 export interface HandlerDeps {
   fetchImpl?: typeof fetch;
+  /** Test seam for the in-memory public-key cache; defaults to the isolate cache. */
+  publicKeyCache?: PublicKeyCache;
 }
 
 interface ExtraHeaders {
@@ -85,20 +87,31 @@ function rateLimitedResponse(retryAfter: number, requestId: string, extra: Extra
   return errorResponse(429, "rate_limited", requestId, { ...extra, "Retry-After": String(retryAfter) });
 }
 
-function routeResultResponse(result: ReadRouteResult, requestId: string, corsHeaders: ExtraHeaders): Response {
+function routeResultResponse(result: RouteResult, requestId: string, corsHeaders: ExtraHeaders): Response {
   if (result.kind === "json") {
     return jsonResponse(result.status, result.body, requestId, {
       ...corsHeaders,
       ...(result.headers ?? {}),
     });
   }
+  if (result.kind === "empty") {
+    return new Response(null, { status: result.status, headers: { ...baseHeaders(requestId), ...corsHeaders } });
+  }
   const extra: ExtraHeaders = { ...corsHeaders };
   if (result.retryAfter !== undefined) extra["Retry-After"] = String(result.retryAfter);
-  return errorResponse(result.status, result.code, requestId, extra);
+  // Our codes and request id always win over extra fields; key_id is a
+  // non-secret string (§10.2, §13.2).
+  const body: Record<string, unknown> = { ...(result.extraBody ?? {}), error: result.code, request_id: requestId };
+  return jsonResponse(result.status, body, requestId, extra);
 }
 
-/** Read-route dispatch (PR3a). Write routes are added by PR3b. */
-async function dispatchReadRoute(matched: RouteMatch, deps: ReadRouteDeps): Promise<ReadRouteResult | null> {
+/** Exact route dispatch. Unknown ids are 404 (router decides). */
+async function dispatchRoute(
+  matched: RouteMatch,
+  deps: RouteDeps,
+  sealed: SealedPayload | undefined,
+  policy: PolicyConfig,
+): Promise<RouteResult | null> {
   switch (matched.route.id) {
     case "GET /v1/actions/variables":
       return handleVariablesList(deps);
@@ -111,6 +124,16 @@ async function dispatchReadRoute(matched: RouteMatch, deps: ReadRouteDeps): Prom
       return handleSecretsList(deps);
     case "GET /v1/actions/secrets/public-key":
       return handlePublicKey(deps);
+    case "PUT /v1/actions/secrets/{name}": {
+      const rawName = matched.params.name;
+      if (rawName === undefined || sealed === undefined) return null;
+      return handleSecretPut(deps, rawName, sealed, policy);
+    }
+    case "DELETE /v1/actions/secrets/{name}": {
+      const rawName = matched.params.name;
+      if (rawName === undefined) return null;
+      return handleSecretDelete(deps, rawName);
+    }
     default:
       return null;
   }
@@ -118,16 +141,18 @@ async function dispatchReadRoute(matched: RouteMatch, deps: ReadRouteDeps): Prom
 
 /**
  * Mints one downscoped installation token for the matched route, runs the
- * read handler and revokes the token in `finally` (§7.3, §7.4). A revoke
- * failure never changes the client response.
+ * handler and revokes the token in `finally` (§7.3, §7.4). A revoke failure
+ * never changes the client response.
  */
 async function runAppRoute(
   matched: RouteMatch,
   capability: RouteCapability,
   config: Config,
   fetchImpl: typeof fetch,
+  cache: PublicKeyCache,
   requestId: string,
   corsHeaders: ExtraHeaders,
+  sealed: SealedPayload | undefined,
 ): Promise<Response> {
   const jwtProvider = createAppJwtProvider({
     appId: config.githubAppId,
@@ -140,22 +165,21 @@ async function runAppRoute(
   });
   const tokenProvider = createInstallationTokenProvider({ installationIdProvider, jwtProvider, fetchImpl });
 
-  // Name pipeline before minting: an invalid / non-allowlisted name must not
-  // even cost an installation token (§6.2; the handler re-checks).
-  if (matched.route.id === "GET /v1/actions/variables/{name}") {
-    const checked = checkName(matched.params.name ?? "", config.allowedSecretNames);
-    if (!checked.ok) return errorResponse(checked.status, checked.code, requestId, corsHeaders);
-  }
-
   try {
     const token = await tokenProvider.get(permissionsForCapability(capability));
-    const deps: ReadRouteDeps = {
+    const deps: RouteDeps = {
       fetchImpl,
       token,
       org: config.githubOrg,
       allowlist: config.allowedSecretNames,
+      publicKeyCache: cache,
+      publicKeyCacheSeconds: config.publicKeyCacheSeconds,
     };
-    const result = await dispatchReadRoute(matched, deps);
+    const policy: PolicyConfig = {
+      visibility: config.secretVisibility,
+      selectedRepositoryIds: config.selectedRepositoryIds,
+    };
+    const result = await dispatchRoute(matched, deps, sealed, policy);
     if (result === null) return errorResponse(404, "not_found", requestId, corsHeaders);
     return routeResultResponse(result, requestId, corsHeaders);
   } catch (error) {
@@ -176,6 +200,7 @@ async function runAppRoute(
 
 async function dispatchRequest(request: Request, env: Env, requestId: string, deps: HandlerDeps): Promise<Response> {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const cache = deps.publicKeyCache ?? publicKeyCache;
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
 
@@ -285,7 +310,33 @@ async function dispatchRequest(request: Request, env: Env, requestId: string, de
   const capability = capabilityForRoute(method, url.pathname);
   if (capability === null) return errorResponse(404, "not_found", requestId, corsHeaders);
 
-  return runAppRoute(matched, capability, config, fetchImpl, requestId, corsHeaders);
+  // Name pipeline before minting: an invalid / non-allowlisted name must not
+  // even cost an installation token (§6.2; the handler re-checks).
+  const rawName = matched.params.name;
+  if (rawName !== undefined) {
+    const checked = checkName(rawName, config.allowedSecretNames);
+    if (!checked.ok) return errorResponse(checked.status, checked.code, requestId, corsHeaders);
+  }
+
+  // Read-only is checked before the body (§10.4, §11.1 step 5).
+  if (capability === "secrets:write" && config.readOnly) {
+    return errorResponse(403, "read_only", requestId, corsHeaders);
+  }
+
+  let sealed: SealedPayload | undefined;
+  if (method === "PUT") {
+    if (!isJsonContentType(request.headers.get("content-type"))) {
+      return errorResponse(415, "unsupported_media_type", requestId, corsHeaders);
+    }
+    const body = await readLimitedRequestBody(request);
+    if (!body.ok) return routeResultResponse(body.result, requestId, corsHeaders);
+    // Payload validation is still step 5: it must not cost an App token.
+    const parsed = parseSealedPayload(body.text);
+    if (!parsed.ok) return errorResponse(400, "invalid_request", requestId, corsHeaders);
+    sealed = parsed.payload;
+  }
+
+  return runAppRoute(matched, capability, config, fetchImpl, cache, requestId, corsHeaders, sealed);
 }
 
 export async function handleRequest(request: Request, env: Env, deps: HandlerDeps = {}): Promise<Response> {
