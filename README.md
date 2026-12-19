@@ -13,11 +13,16 @@ owner+org-admin authentication, and exactly two routes:
 |---|---|---|---|
 | GET | `/health` | no | no config, no CORS headers, no rate limit, no GitHub |
 | GET | `/v1/whoami` | owner | `{id, login, org_admin: true}` after auth |
+| GET | `/v1/actions/variables` | owner | allowlisted variables, metadata only (no values) |
+| GET | `/v1/actions/variables/{name}` | owner | one variable including its value, `Cache-Control: no-store` |
+| GET | `/v1/actions/secrets` | owner | allowlisted secret names and metadata only |
+| GET | `/v1/actions/secrets/public-key` | owner | `{key_id, key}` for the browser sealed box |
 
 Everything else answers `404 not_found` (after the earlier phases), and every
 route except `/health` answers `503 config_invalid` until the configuration is
-complete. No upstream GitHub calls happen in PR1 except `GET /user` and the org
-membership checks that authenticate the caller.
+complete. Upstream calls are limited to GitHub's own API origin: `GET /user`
+and the org membership checks that authenticate the caller, plus the Actions
+read endpoints above through a downscoped installation token.
 
 **PR2 adds the GitHub App credential layer** (stacked on PR1; no public route
 changes): RS256 App JWT without `aud` (§7.1), server-side installation id
@@ -26,13 +31,22 @@ least-privilege downscoped permissions, reused only inside one request while
 valid, and revoked after use (§7.3-§7.4). Everything is covered by unit tests
 with a mocked GitHub API.
 
+**PR3a adds the read routes** (stacked on PR2): `src/upstream.ts` (fixed
+`https://api.github.com` origin, `redirect: "manual"`, 10 s timeout, 1 MiB
+response cap enforced while streaming), `src/names.ts` (decode exactly once →
+UPPERCASE → `^[A-Z][A-Z0-9_]{0,63}$` → exact allowlist) and the variables /
+secrets read handlers. Write routes do not exist yet (PR3b).
+
 ## Layout
 
 ```
 src/config.ts      fail-closed config validation (§4), PEM/DER key checks (§7.1)
 src/auth.ts        Bearer parsing, GET /user owner check, org admin check (§5)
+src/names.ts       decode once, uppercase, strict regex, exact allowlist (§6)
 src/github-app.ts  App JWT, installation id, token mint/downscope/revoke (§7)
 src/permissions.ts exact least-privilege permission object per route (§7.4)
+src/upstream.ts    fixed-origin client: manual redirects, timeout, 1 MiB cap (§11.3)
+src/routes/        read handlers for variables and secrets (§10)
 src/cors.ts        exact-origin CORS and preflight decisions (§11.2)
 src/rate-limit.ts  HMAC client key + Durable Object fixed-window limiter (§12)
 src/router.ts      exact method+path routing (§10.1)
@@ -94,6 +108,17 @@ per route (never `variables: write`), `expires_at` never sent on mint, one retry
 for a nearly expired token, in-request reuse only while >60s remain, revoke on
 dispose (idempotent) and revoke-failure reporting, fail-closed error mapping,
 and the absence of JWT/token/upstream-body leakage in logs and errors.
+
+The PR3a suite pins the read surface: the §6.2 name pipeline (single decode,
+double-encoding and alphabet rejection, uppercase, 64-char cap, exact allowlist
+with no wildcard/prefix matching, filtered and deduplicated upstream lists),
+the fixed upstream origin with manual redirects, the 10 s timeout, the 1 MiB
+streaming cap, pagination up to 1000 items (`list_truncated` instead of a
+partial list), variables/secrets filtering without values, public-key
+validation (`key_id` numeric string, strict standard base64, 32 bytes), the
+§11.4 error mapping for reads (3xx/401/403/5xx → 502, 422 → 400, 429 and 403
+secondary → 503 with a capped `Retry-After`), per-route downscoped permissions,
+revocation in `finally`, and no token leakage.
 
 ## Owner-only steps (deploy)
 
