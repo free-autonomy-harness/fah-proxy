@@ -255,8 +255,13 @@ describe("real sealed box roundtrip with a test keypair (§9.1)", () => {
     );
     expect(sodium.to_string(decrypted)).toBe("PROXY_SMOKE_1=not-a-real-secret");
 
-    // The URL-safe variant of the same ciphertext is rejected.
-    const urlSafe = sodium.to_base64(ciphertext, sodium.base64_variants.URLSAFE);
-    expect(parseSealedPayload(sealedJson(urlSafe)).ok).toBe(false);
+    // The URL-safe alphabet is rejected. The replacement is forced: a random
+    // ciphertext may contain no "+" or "/" at all, which made the plain
+    // URLSAFE variant flaky (it can be byte-identical to ORIGINAL).
+    for (const urlSafeChar of ["-", "_"]) {
+      const urlSafe = `${encryptedValue.slice(0, 4)}${urlSafeChar}${encryptedValue.slice(5)}`;
+      expect(urlSafe).not.toBe(encryptedValue);
+      expect(parseSealedPayload(sealedJson(urlSafe)).ok).toBe(false);
+    }
   });
 });

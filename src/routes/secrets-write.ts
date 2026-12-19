@@ -67,7 +67,7 @@ export async function readLimitedRequestBody(
 ): Promise<BodyReadResult> {
   const declared = request.headers.get("content-length");
   if (declared !== null && /^[0-9]+$/u.test(declared) && Number(declared) > maxBytes) {
-    return { ok: false, result: errorResult(413, "payload_too_large", "payload_too_large") };
+    return { ok: false, result: errorResult("payload_too_large", "payload_too_large") };
   }
   if (request.body === null) return { ok: true, text: "" };
 
@@ -82,12 +82,12 @@ export async function readLimitedRequestBody(
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        return { ok: false, result: errorResult(413, "payload_too_large", "payload_too_large") };
+        return { ok: false, result: errorResult("payload_too_large", "payload_too_large") };
       }
       chunks.push(value);
     }
   } catch {
-    return { ok: false, result: errorResult(400, "invalid_request", "invalid_request") };
+    return { ok: false, result: errorResult("invalid_request", "invalid_request") };
   }
 
   const bytes = new Uint8Array(total);
@@ -99,7 +99,7 @@ export async function readLimitedRequestBody(
   try {
     return { ok: true, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
   } catch {
-    return { ok: false, result: errorResult(400, "invalid_request", "invalid_request") };
+    return { ok: false, result: errorResult("invalid_request", "invalid_request") };
   }
 }
 
@@ -140,7 +140,7 @@ export async function handleSecretPut(
   policy: PolicyConfig,
 ): Promise<RouteResult> {
   const checked = checkName(rawName, deps.allowlist);
-  if (!checked.ok) return errorResult(checked.status, checked.code, checked.reason);
+  if (!checked.ok) return errorResult(checked.code, checked.reason);
 
   const policyVerdict = await checkSecretPolicy(deps, checked.name, policy);
   if (!policyVerdict.ok) return policyVerdict.result;
@@ -148,7 +148,10 @@ export async function handleSecretPut(
   const keyLookup = await lookupPublicKey(deps, "fresh");
   if (!keyLookup.ok) return keyLookup.result;
   if (keyLookup.key.keyId !== sealed.keyId) {
-    return errorResult(409, "key_mismatch", "key_mismatch", undefined, { key_id: keyLookup.key.keyId });
+    return errorResult("key_mismatch", "key_mismatch", {
+      extraBody: { key_id: keyLookup.key.keyId },
+      audit: { upstreamStatus: 200, keyId: keyLookup.key.keyId },
+    });
   }
 
   const call = await requestUpstream(deps, "PUT", `${secretsPath(deps.org)}/${encodeURIComponent(checked.name)}`, {
@@ -158,10 +161,10 @@ export async function handleSecretPut(
   if (!call.ok) return call.result;
 
   if (call.response.status === 201 || call.response.status === 204) {
-    return emptyResult(204, { reason: "updated" });
+    return emptyResult(204, { upstreamStatus: call.response.status, keyId: sealed.keyId });
   }
   const failure = mapUpstreamFailure(call.response);
-  return failure ?? upstreamErrorResult();
+  return failure ?? upstreamErrorResult({ upstreamStatus: call.response.status });
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +177,7 @@ export async function handleSecretPut(
  */
 export async function handleSecretDelete(deps: RouteDeps, rawName: string): Promise<RouteResult> {
   const checked = checkName(rawName, deps.allowlist);
-  if (!checked.ok) return errorResult(checked.status, checked.code, checked.reason);
+  if (!checked.ok) return errorResult(checked.code, checked.reason);
   const path = `${secretsPath(deps.org)}/${encodeURIComponent(checked.name)}`;
 
   const pre = await requestUpstream(deps, "GET", path);
@@ -193,23 +196,19 @@ export async function handleSecretDelete(deps: RouteDeps, rawName: string): Prom
   if (!deleted.ok) return deleted.result;
 
   if (deleted.response.status === 204) {
-    return emptyResult(204, { reason: "deleted", resourceExisted: existed });
+    return emptyResult(204, { upstreamStatus: deleted.response.status, resourceExisted: existed });
   }
   if (deleted.response.status === 404) {
     // The secret vanished between the pre-GET and the DELETE: report an
     // upstream error instead of pretending the operation was clean. The
     // audit keeps the fact that it existed (§10.2).
     if (existed) {
-      return {
-        kind: "error",
-        status: 502,
-        code: "upstream_error",
-        reason: "upstream_error",
-        audit: { reason: "upstream_error", resourceExisted: true },
-      };
+      return errorResult("upstream_error", "upstream_error", {
+        audit: { upstreamStatus: deleted.response.status, resourceExisted: true },
+      });
     }
-    return emptyResult(204, { reason: "absent", resourceExisted: false });
+    return emptyResult(204, { upstreamStatus: deleted.response.status, resourceExisted: false });
   }
   const failure = mapUpstreamFailure(deleted.response);
-  return failure ?? upstreamErrorResult();
+  return failure ?? upstreamErrorResult({ upstreamStatus: deleted.response.status });
 }

@@ -37,13 +37,16 @@ export async function handleVariablesList(deps: RouteDeps): Promise<RouteResult>
   const collected = await collectUpstreamList(deps, variablesPath(deps.org), parseVariablesPage);
   if (!collected.ok) return collected.result;
   const entries = filterResourceEntries(collected.items, deps.allowlist);
-  if (entries === null) return upstreamErrorResult();
-  return jsonResult(200, { variables: entries, count: entries.length });
+  if (entries === null) return upstreamErrorResult({ upstreamStatus: collected.upstreamStatus });
+  return jsonResult(200, { variables: entries, count: entries.length }, undefined, {
+    resultCount: entries.length,
+    upstreamStatus: collected.upstreamStatus,
+  });
 }
 
 export async function handleVariableGet(deps: RouteDeps, rawName: string): Promise<RouteResult> {
   const checked = checkName(rawName, deps.allowlist);
-  if (!checked.ok) return errorResult(checked.status, checked.code, checked.reason);
+  if (!checked.ok) return errorResult(checked.code, checked.reason);
 
   const call = await requestUpstream(deps, "GET", `${variablesPath(deps.org)}/${encodeURIComponent(checked.name)}`);
   if (!call.ok) return call.result;
@@ -59,10 +62,10 @@ export async function handleVariableGet(deps: RouteDeps, rawName: string): Promi
   // upstream name is never reflected to the client.
   const upstreamName = typeof body.name === "string" ? canonicalizeName(body.name) : null;
   if (upstreamName === null || !upstreamName.ok || upstreamName.name !== checked.name) {
-    return upstreamErrorResult();
+    return upstreamErrorResult({ upstreamStatus: call.response.status });
   }
   if (typeof body.value !== "string" || typeof body.created_at !== "string" || typeof body.updated_at !== "string") {
-    return upstreamErrorResult();
+    return upstreamErrorResult({ upstreamStatus: call.response.status });
   }
   // A variable value is sensitive data (§10.2): no-store is explicit here and
   // also part of the standard headers of every response.
@@ -70,5 +73,6 @@ export async function handleVariableGet(deps: RouteDeps, rawName: string): Promi
     200,
     { name: checked.name, value: body.value, created_at: body.created_at, updated_at: body.updated_at },
     { "Cache-Control": "no-store" },
+    { upstreamStatus: call.response.status },
   );
 }
