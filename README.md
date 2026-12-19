@@ -19,11 +19,20 @@ route except `/health` answers `503 config_invalid` until the configuration is
 complete. No upstream GitHub calls happen in PR1 except `GET /user` and the org
 membership checks that authenticate the caller.
 
+**PR2 adds the GitHub App credential layer** (stacked on PR1; no public route
+changes): RS256 App JWT without `aud` (§7.1), server-side installation id
+discovery with an account check (§7.2), and installation tokens minted with
+least-privilege downscoped permissions, reused only inside one request while
+valid, and revoked after use (§7.3-§7.4). Everything is covered by unit tests
+with a mocked GitHub API.
+
 ## Layout
 
 ```
 src/config.ts      fail-closed config validation (§4), PEM/DER key checks (§7.1)
 src/auth.ts        Bearer parsing, GET /user owner check, org admin check (§5)
+src/github-app.ts  App JWT, installation id, token mint/downscope/revoke (§7)
+src/permissions.ts exact least-privilege permission object per route (§7.4)
 src/cors.ts        exact-origin CORS and preflight decisions (§11.2)
 src/rate-limit.ts  HMAC client key + Durable Object fixed-window limiter (§12)
 src/router.ts      exact method+path routing (§10.1)
@@ -76,6 +85,15 @@ preflight 204/403/404, `/health` without CORS), Durable Object rate limiting
 (HMAC of `CF-Connecting-IP`, `X-Forwarded-For` ignored, two-phase buckets,
 `/health` never touches the DO), routing, response headers and the absence of
 token/salt leakage in logs.
+
+The PR2 suite pins the App layer: JWT header/claims (no `aud`, `exp - iat =
+600`), RS256 signature verification, PKCS#8 and GitHub PKCS#1 fixtures yielding
+the same public key, JWT reuse capped at 8 minutes, installation account
+checking and the 1-hour cache (cleared on 401/404), exact permission objects
+per route (never `variables: write`), `expires_at` never sent on mint, one retry
+for a nearly expired token, in-request reuse only while >60s remain, revoke on
+dispose (idempotent) and revoke-failure reporting, fail-closed error mapping,
+and the absence of JWT/token/upstream-body leakage in logs and errors.
 
 ## Owner-only steps (deploy)
 
