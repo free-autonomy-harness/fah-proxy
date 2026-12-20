@@ -222,8 +222,11 @@ describe("App JWT (§7.1)", () => {
   });
 
   it("produces the same public key from PKCS#8 and the GitHub PKCS#1 fixture", async () => {
-    const fromPkcs8 = await jwtProvider({ privateKeyPkcs8: PKCS8_DER }).get();
-    const fromPkcs1 = await jwtProvider({ privateKeyPkcs8: PKCS1_WRAPPED_DER }).get();
+    // Fixed clock: both providers must produce identical claims (a real
+    // Date.now() could cross a second boundary between the two calls).
+    const now = fakeClock(START_MS).now;
+    const fromPkcs8 = await jwtProvider({ privateKeyPkcs8: PKCS8_DER, now }).get();
+    const fromPkcs1 = await jwtProvider({ privateKeyPkcs8: PKCS1_WRAPPED_DER, now }).get();
     expect(await verifyJwtSignature(fromPkcs8)).toBe(true);
     expect(await verifyJwtSignature(fromPkcs1)).toBe(true);
     expect(claimsOf(fromPkcs8)).toEqual(claimsOf(fromPkcs1));
@@ -452,16 +455,52 @@ describe("installation token mint (§7.3, §7.4)", () => {
   });
 
   it.each([
-    ["missing token", { expires_at: new Date(START_MS + 3_600_000).toISOString() }],
-    ["empty token", { token: "", expires_at: new Date(START_MS + 3_600_000).toISOString() }],
-    ["missing expires_at", { token: TOKEN_CANARY }],
-    ["unparseable expires_at", { token: TOKEN_CANARY, expires_at: "soon" }],
-  ])("rejects a malformed mint body (%s)", async (_label, body) => {
+    ["missing token", { expires_at: new Date(START_MS + 3_600_000).toISOString() }, 0],
+    ["empty token", { token: "", expires_at: new Date(START_MS + 3_600_000).toISOString() }, 0],
+    ["missing expires_at", { token: TOKEN_CANARY }, 1],
+    ["unparseable expires_at", { token: TOKEN_CANARY, expires_at: "soon" }, 1],
+  ])("rejects a malformed mint body (%s)", async (_label, body, expectedRevokes) => {
     const app = createAppFetch({ mint: () => jsonResponse(body, 201) });
     const error = await mintInstallationToken(mintOptions({ fetchImpl: app.fetchImpl })).catch(
       (caught: unknown) => caught,
     );
     expectAppAuthError(error, "upstream_error", 201);
+    // A token that was read but is unusable is revoked best-effort.
+    expect(app.revokeCalls()).toBe(expectedRevokes);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+    "refuses an invalid installation id (%s) before any request",
+    async (installationId) => {
+      const app = createAppFetch();
+      const error = await mintInstallationToken(mintOptions({ installationId, fetchImpl: app.fetchImpl })).catch(
+        (caught: unknown) => caught,
+      );
+      expectAppAuthError(error, "internal_error", null);
+      expect(app.calls).toHaveLength(0);
+    },
+  );
+
+  it("reports a failed revoke of a discarded near-expiry token", async () => {
+    const clock = fakeClock();
+    const app = createAppFetch(
+      {
+        mint: () =>
+          jsonResponse({ token: TOKEN_CANARY, expires_at: new Date(clock.now() + 30_000).toISOString() }, 201),
+        revoke: () => jsonResponse({ message: "SECRET upstream detail" }, 500),
+      },
+      clock,
+    );
+    const failures: RevokeOutcome[] = [];
+    const error = await mintInstallationToken(
+      mintOptions({ fetchImpl: app.fetchImpl, now: clock.now, onRevokeFailure: (outcome) => failures.push(outcome) }),
+    ).catch((caught: unknown) => caught);
+    expectAppAuthError(error, "upstream_error", 201);
+    expect(app.revokeCalls()).toBe(2);
+    expect(failures).toEqual([
+      { ok: false, upstreamStatus: 500 },
+      { ok: false, upstreamStatus: 500 },
+    ]);
   });
 
   it("maps a network failure to upstream_error with a null status", async () => {
@@ -531,6 +570,17 @@ describe("per-request installation token (§7.3)", () => {
     clock.advance(1); // now under 60s: mint again
     expect(await provider.get(SECRETS_READ)).toBe(TOKEN_CANARY);
     expect(app.mintCalls()).toBe(2);
+  });
+
+  it("mints once for concurrent get() with the same permission set", async () => {
+    const { app, provider } = createProvider();
+    const [first, second] = await Promise.all([provider.get(SECRETS_READ), provider.get(SECRETS_READ)]);
+    expect(first).toBe(TOKEN_CANARY);
+    expect(second).toBe(TOKEN_CANARY);
+    // One shared mint: no token can be overwritten in the holder and leaked.
+    expect(app.mintCalls()).toBe(1);
+    expect(await provider.dispose()).toEqual([{ ok: true, upstreamStatus: 204 }]);
+    expect(app.revokeCalls()).toBe(1);
   });
 
   it("rejects an invalid permission set before any fetch", async () => {

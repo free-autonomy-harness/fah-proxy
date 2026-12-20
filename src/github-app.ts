@@ -238,6 +238,12 @@ export interface MintInstallationTokenOptions {
   jwtProvider: AppJwtProvider;
   fetchImpl?: typeof fetch;
   now?: Now;
+  /**
+   * Called once per failed best-effort revoke of a token that will never be
+   * returned. The caller writes the separate §13.2 audit event; the mint's own
+   * error is never changed by it (§7.3).
+   */
+  onRevokeFailure?: (outcome: RevokeOutcome) => void;
 }
 
 /**
@@ -246,12 +252,31 @@ export interface MintInstallationTokenOptions {
  * A token that already expires within a minute is retried once.
  */
 export async function mintInstallationToken(options: MintInstallationTokenOptions): Promise<MintedInstallationToken> {
+  // Defense in depth: the provider already validates the id it got from
+  // parseInstallation, but this exported helper must not build a URL from an
+  // arbitrary number.
+  if (!Number.isSafeInteger(options.installationId) || options.installationId <= 0) {
+    throw new AppAuthError("internal_error");
+  }
   if (!isLeastPrivilegePermissions(options.permissions)) throw new AppAuthError("internal_error");
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
   const jwt = await options.jwtProvider.get();
   const url = `${GITHUB_API}/app/installations/${options.installationId}/access_tokens`;
   const requestBody = JSON.stringify({ permissions: options.permissions });
+
+  // A token that was minted but will never be returned or cached must not
+  // stay alive. The revoke is best effort: its failure is reported through
+  // onRevokeFailure and never changes the outcome of the mint.
+  const revokeBestEffort = async (token: string): Promise<void> => {
+    const outcome = await revokeInstallationToken(token, fetchImpl);
+    if (outcome.ok) return;
+    try {
+      options.onRevokeFailure?.(outcome);
+    } catch {
+      // A failing callback must never change the mint outcome.
+    }
+  };
 
   let lastStatus: number | null = null;
   for (let attempt = 0; attempt < MINT_ATTEMPTS; attempt++) {
@@ -275,24 +300,26 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
     } catch {
       throw new AppAuthError("upstream_error", response.status);
     }
-    if (
-      !isRecord(body) ||
-      typeof body.token !== "string" ||
-      body.token.length === 0 ||
-      typeof body.expires_at !== "string"
-    ) {
+    if (!isRecord(body) || typeof body.token !== "string" || body.token.length === 0) {
       throw new AppAuthError("upstream_error", response.status);
     }
-    const expiresAtMs = Date.parse(body.expires_at);
-    if (!Number.isFinite(expiresAtMs)) throw new AppAuthError("upstream_error", response.status);
+    const token = body.token;
+    const expiresAtMs = typeof body.expires_at === "string" ? Date.parse(body.expires_at) : Number.NaN;
+    if (!Number.isFinite(expiresAtMs)) {
+      // The token was read but is unusable: revoke it before failing.
+      await revokeBestEffort(token);
+      throw new AppAuthError("upstream_error", response.status);
+    }
     if (expiresAtMs >= now() + TOKEN_EXPIRY_MARGIN_MS) {
-      return { token: body.token, expiresAtMs };
+      return { token, expiresAtMs };
     }
     // Too close to expiry: treat as an error and try once more (§7.3). The
     // unusable token is revoked best-effort first - it was minted but will
     // never be cached or returned, so it must not stay alive.
-    await revokeInstallationToken(body.token, fetchImpl);
+    await revokeBestEffort(token);
   }
+  // Both mint responses were 201 but unusably short-lived, so the reported
+  // upstream status is 201 (the mint succeeded; only the token was unusable).
   throw new AppAuthError("upstream_error", lastStatus);
 }
 
@@ -369,6 +396,9 @@ export function createInstallationTokenProvider(
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
   const tokens = new Map<string, MintedInstallationToken>();
+  // One mint per permission set at a time: concurrent get() calls share the
+  // promise, so a token can never be overwritten in `tokens` and leaked.
+  const inFlight = new Map<string, Promise<MintedInstallationToken>>();
 
   return {
     async get(permissions: InstallationPermissions): Promise<string> {
@@ -377,16 +407,28 @@ export function createInstallationTokenProvider(
       const cached = tokens.get(cacheKey);
       if (cached !== undefined && now() + TOKEN_EXPIRY_MARGIN_MS <= cached.expiresAtMs) return cached.token;
 
-      const installationId = await options.installationIdProvider.get();
-      const minted = await mintInstallationToken({
-        installationId,
-        permissions,
-        jwtProvider: options.jwtProvider,
-        fetchImpl,
-        now,
-      });
-      tokens.set(cacheKey, minted);
-      return minted.token;
+      const pending = inFlight.get(cacheKey);
+      if (pending !== undefined) return (await pending).token;
+
+      const minting = (async (): Promise<MintedInstallationToken> => {
+        const installationId = await options.installationIdProvider.get();
+        return mintInstallationToken({
+          installationId,
+          permissions,
+          jwtProvider: options.jwtProvider,
+          fetchImpl,
+          now,
+          onRevokeFailure: options.onRevokeFailure,
+        });
+      })();
+      inFlight.set(cacheKey, minting);
+      try {
+        const minted = await minting;
+        tokens.set(cacheKey, minted);
+        return minted.token;
+      } finally {
+        inFlight.delete(cacheKey);
+      }
     },
 
     async dispose(): Promise<RevokeOutcome[]> {
