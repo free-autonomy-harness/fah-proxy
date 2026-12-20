@@ -566,3 +566,32 @@ describe("DELETE /v1/actions/secrets/{name} (§10.2, §11.4)", () => {
     expect(text).not.toContain(TEST_TOKEN);
   });
 });
+
+// ---------------------------------------------------------------------------
+// No secret leakage on the write path (§13.1)
+// ---------------------------------------------------------------------------
+
+describe("no sealed body leakage in logs (§13.1)", () => {
+  it("never logs the sealed request body, the plaintext canary or the token", async () => {
+    const captured: string[] = [];
+    const originals = { log: console.log, warn: console.warn, error: console.error, info: console.info, debug: console.debug };
+    for (const name of ["log", "warn", "error", "info", "debug"] as const) {
+      console[name] = (...args: unknown[]) => {
+        captured.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "));
+      };
+    }
+    try {
+      const accepted = await put(world());
+      expect(accepted.status).toBe(204);
+      const rejected = await put(world(), sealedBody({ value: "PLAINTEXT_CANARY" }));
+      expect(rejected.status).toBe(400);
+    } finally {
+      for (const name of ["log", "warn", "error", "info", "debug"] as const) console[name] = originals[name];
+    }
+    const joined = captured.join("\n");
+    expect(joined).not.toContain(CIPHERTEXT_B64);
+    expect(joined).not.toContain("PLAINTEXT_CANARY");
+    expect(joined).not.toContain(TEST_INSTALLATION_TOKEN);
+    expect(joined).not.toContain(TEST_TOKEN);
+  });
+});

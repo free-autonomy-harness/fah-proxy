@@ -125,9 +125,11 @@ export async function checkSecretPolicy(
   const liveVisibility = body.visibility;
 
   if (liveVisibility === "selected") {
+    // A deterministic visibility mismatch is decided before the id pages are
+    // read: an endpoint failure must not turn 409 into 502.
+    if (policy.visibility !== "selected") return { ok: false, result: policyMismatch() };
     const repositories = await readSelectedRepositoryIds(deps, secretPath);
     if (!repositories.ok) return { ok: false, result: repositories.result };
-    if (policy.visibility !== "selected") return { ok: false, result: policyMismatch() };
     if (!sameIdSet(repositories.ids, policy.selectedRepositoryIds)) return { ok: false, result: policyMismatch() };
     return { ok: true };
   }

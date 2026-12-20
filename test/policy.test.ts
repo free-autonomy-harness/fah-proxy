@@ -80,6 +80,20 @@ describe("policy reconciliation before PUT (§8.3)", () => {
     if (!result.ok) expect(errorOf(result.result)).toBe("policy_mismatch");
   });
 
+  it("decides the selected-vs-config mismatch before reading repositories (no 502)", async () => {
+    const paths: string[] = [];
+    const result = await verdict(
+      (url) => {
+        paths.push(url.pathname);
+        return url.pathname === REPOS_PATH ? json({ message: "boom" }, 500) : secretWith("selected");
+      },
+      ALL,
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(errorOf(result.result)).toBe("policy_mismatch");
+    expect(paths).not.toContain(REPOS_PATH);
+  });
+
   it("is 409 when the live policy is not selected but config is", async () => {
     const result = await verdict(() => secretWith("all"), {
       visibility: "selected",

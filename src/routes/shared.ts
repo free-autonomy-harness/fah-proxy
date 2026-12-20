@@ -84,10 +84,6 @@ export function listTruncatedResult(): RouteResult {
   return errorResult(502, "upstream_error", "list_truncated");
 }
 
-export function policyMismatchResult(): RouteResult {
-  return errorResult(409, "policy_mismatch", "policy_mismatch");
-}
-
 /**
  * Maps a non-2xx upstream answer to the client code (§10.3, §11.4):
  *   3xx / 401 / 403 / 5xx / other -> 502 upstream_error
