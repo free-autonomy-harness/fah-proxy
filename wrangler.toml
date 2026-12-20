@@ -1,0 +1,46 @@
+# fah-proxy Worker configuration (PROXY_V1 §4.3).
+#
+# Secrets are NEVER written here. `GITHUB_APP_PRIVATE_KEY` and
+# `DEPLOYMENT_SALT` are Cloudflare secret bindings, set by the owner with
+# `wrangler secret put <NAME>` (see README, "Owner-only steps").
+#
+# The [vars] block below carries PLACEHOLDERS only. Placeholder values are
+# intentionally invalid (OWNER_USER_ID = "0", GITHUB_APP_ID = "0",
+# ALLOWED_ORIGIN on example.invalid), so the Worker fails closed with
+# 503 config_invalid until the owner replaces them with real values.
+
+name = "fah-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+GITHUB_ORG = "free-autonomy-harness"
+# Numeric GitHub user id of the owner (GET /users/{login} -> id), NOT a login.
+OWNER_USER_ID = "0"
+# Exact console origin: https, no trailing slash, no path, no wildcard.
+ALLOWED_ORIGIN = "https://console.example.invalid"
+GITHUB_APP_ID = "0"
+# JSON array of CANONICAL uppercase names, each listed explicitly.
+# Empty array is valid and denies every name. Never use wildcards.
+ALLOWED_SECRET_NAMES = "[]"
+SECRET_VISIBILITY = "all"
+# SELECTED_REPOSITORY_IDS is required (non-empty) only for "selected".
+# PROXY_READ_ONLY: only the exact string "false" enables secret writes.
+PROXY_READ_ONLY = "true"
+PUBLIC_KEY_CACHE_SECONDS = "120"
+RATE_LIMIT_AUTH_PER_MIN = "30"
+RATE_LIMIT_READ_PER_MIN = "60"
+RATE_LIMIT_WRITE_PER_MIN = "10"
+RATE_LIMIT_COMMON_PER_MIN = "100"
+
+# Durable Object binding for the per-IP rate limiter (§12). The namespace is
+# created by the migration below on the first deploy; its id is owner-managed
+# account state (never a secret) and is not committed anywhere.
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RateLimiter"]
