@@ -43,7 +43,9 @@ secrets read handlers.
 /v1/actions/secrets/{name}`, enabled only by the exact `PROXY_READ_ONLY=false`.
 PUT accepts only `{encrypted_value, key_id}` (strict standard base64, duplicate
 JSON keys rejected, 16 KiB body cap), reconciles the live secret visibility with
-the configured policy (409 `policy_mismatch`), always re-reads the public key
+the configured policy (409 `policy_mismatch`) and forwards that policy
+(`visibility`, plus `selected_repository_ids` for `selected`) on the upstream
+PUT so it is applied and not just checked, always re-reads the public key
 (409 `key_mismatch` with the current id) and never sees plaintext. The public
 key is cached in memory for at most 120 s (`PUBLIC_KEY_CACHE_SECONDS`) on GET.
 DELETE does a pre-GET so a 404 race becomes 502, never a fake 204.

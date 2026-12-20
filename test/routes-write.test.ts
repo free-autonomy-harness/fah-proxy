@@ -178,11 +178,73 @@ describe("PUT /v1/actions/secrets/{name} (§8.3, §9.2, §10.2)", () => {
       `PUT ${SECRET_PATH}`,
     ]);
 
-    expect(putBody(github)).toEqual({ encrypted_value: CIPHERTEXT_B64, key_id: KEY_ID });
+    expect(putBody(github)).toEqual({ encrypted_value: CIPHERTEXT_B64, key_id: KEY_ID, visibility: "all" });
     const putCall = methodCalls(github, "PUT", SECRET_PATH)[0];
     expect(authorizationOf(putCall ?? {})).toBe(`Bearer ${TEST_INSTALLATION_TOKEN}`);
     const text = await response.text();
     expect(text).not.toContain(CIPHERTEXT_B64);
+  });
+
+  it.each([
+    ["all", undefined, "all", undefined],
+    ["private", undefined, "private", undefined],
+    ["selected", "[2, 10]", "selected", [2, 10]],
+  ] as const)(
+    "forwards the configured %s policy to the upstream PUT",
+    async (visibility, selectedRaw, expectedVisibility, expectedIds) => {
+      const env = writeEnv({
+        SECRET_VISIBILITY: visibility,
+        ...(selectedRaw === undefined ? {} : { SELECTED_REPOSITORY_IDS: selectedRaw }),
+      });
+      const github = world({
+        upstream: (url, init) => {
+          const method = (init?.method ?? "GET").toUpperCase();
+          if (url.pathname === SECRET_PATH && method === "GET") {
+            return jsonResponse({ visibility: expectedVisibility });
+          }
+          if (url.pathname === SECRET_PATH && method === "PUT") return new Response(null, { status: 204 });
+          if (url.pathname === PUBLIC_KEY_PATH) return jsonResponse({ key_id: KEY_ID, key: PUBLIC_KEY_B64 });
+          return jsonResponse({}, 500);
+        },
+        ...(visibility === "selected"
+          ? { repositories: () => jsonResponse({ total_count: 2, repositories: [{ id: 2 }, { id: 10 }] }) }
+          : {}),
+      });
+      const response = await put(github, sealedBody(), env);
+      expect(response.status).toBe(204);
+      const body = putBody(github);
+      expect(body.encrypted_value).toBe(CIPHERTEXT_B64);
+      expect(body.key_id).toBe(KEY_ID);
+      expect(body.visibility).toBe(expectedVisibility);
+      if (expectedIds === undefined) {
+        expect(body).not.toHaveProperty("selected_repository_ids");
+      } else {
+        expect(body.selected_repository_ids).toEqual(expectedIds);
+      }
+    },
+  );
+
+  it("sends the configured policy on create (policy GET 404), selected ids included", async () => {
+    const env = writeEnv({ SECRET_VISIBILITY: "selected", SELECTED_REPOSITORY_IDS: "[3, 4]" });
+    const github = createGithubFetch({
+      upstream: (url, init) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.pathname === PUBLIC_KEY_PATH) return jsonResponse({ key_id: KEY_ID, key: PUBLIC_KEY_B64 });
+        if (url.pathname === SECRET_PATH && method === "GET") return jsonResponse({}, 404);
+        if (url.pathname === SECRET_PATH && method === "PUT") return new Response(null, { status: 201 });
+        return jsonResponse({}, 500);
+      },
+    });
+    const response = await put(github, sealedBody(), env);
+    expect(response.status).toBe(204);
+    expect(putBody(github)).toEqual({
+      encrypted_value: CIPHERTEXT_B64,
+      key_id: KEY_ID,
+      visibility: "selected",
+      selected_repository_ids: [3, 4],
+    });
+    // No live repositories subresource for a secret that does not exist yet.
+    expect(methodCalls(github, "GET", REPOSITORIES_PATH)).toHaveLength(0);
   });
 
   it("maps upstream PUT 201 (created) to the client's 204", async () => {

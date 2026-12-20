@@ -108,6 +108,24 @@ export async function readLimitedRequestBody(
 // ---------------------------------------------------------------------------
 
 /**
+ * §8.3: the upstream PUT carries the configured policy, not just the
+ * ciphertext. Without `visibility` GitHub falls back to its default (`all`) on
+ * create and may reset an existing secret, so the reconciled policy would be
+ * checked but never applied. `selected_repository_ids` is sent only for
+ * `selected` (the API rejects it otherwise).
+ */
+export function secretPutBody(sealed: SealedPayload, policy: PolicyConfig): Record<string, unknown> {
+  return {
+    encrypted_value: sealed.encryptedValue,
+    key_id: sealed.keyId,
+    visibility: policy.visibility,
+    ...(policy.visibility === "selected"
+      ? { selected_repository_ids: [...policy.selectedRepositoryIds] }
+      : {}),
+  };
+}
+
+/**
  * §9.2: policy check -> forced-fresh public key (cache ignored) -> key_id
  * compare (409 with the current id on mismatch) -> upstream PUT. 201 and 204
  * from GitHub both become the client's 204.
@@ -134,7 +152,7 @@ export async function handleSecretPut(
   }
 
   const call = await requestUpstream(deps, "PUT", `${secretsPath(deps.org)}/${encodeURIComponent(checked.name)}`, {
-    body: JSON.stringify({ encrypted_value: sealed.encryptedValue, key_id: sealed.keyId }),
+    body: JSON.stringify(secretPutBody(sealed, policy)),
     contentType: "application/json",
   });
   if (!call.ok) return call.result;
