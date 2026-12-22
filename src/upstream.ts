@@ -12,6 +12,12 @@ import { GITHUB_API } from "./auth";
 export const UPSTREAM_TIMEOUT_MS = 10_000;
 export const UPSTREAM_MAX_RESPONSE_BYTES = 1024 * 1024;
 export const UPSTREAM_RETRY_AFTER_CAP_SECONDS = 60;
+/**
+ * The byte cap bounds every chunk that carries bytes, but an endless stream of
+ * zero-length chunks would never trip it. Empty reads get their own small
+ * budget: a stream that exceeds it is treated as oversized, not read forever.
+ */
+export const UPSTREAM_MAX_EMPTY_CHUNKS = 16;
 
 export type UpstreamErrorCode = "network" | "timeout" | "too_large" | "invalid_json";
 
@@ -66,11 +72,18 @@ export async function readLimitedBody(
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let empty = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value === undefined) continue;
+      if (value === undefined || value.byteLength === 0) {
+        if (++empty > UPSTREAM_MAX_EMPTY_CHUNKS) {
+          await reader.cancel().catch(() => {});
+          throw new UpstreamError("too_large");
+        }
+        continue;
+      }
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});

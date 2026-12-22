@@ -24,6 +24,12 @@ import {
 
 /** §11.3: request body limit for PUT. */
 export const MAX_REQUEST_BODY_BYTES = 16 * 1024;
+/**
+ * Same reasoning as the upstream reader: the byte cap does not stop a stream
+ * of zero-length chunks, so empty reads have their own small budget and
+ * exceeding it is a fail-closed 413, never an endless read.
+ */
+export const MAX_REQUEST_BODY_EMPTY_CHUNKS = 16;
 
 function secretsPath(org: string): string {
   return `/orgs/${encodeURIComponent(org)}/actions/secrets`;
@@ -74,11 +80,18 @@ export async function readLimitedRequestBody(
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let empty = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value === undefined) continue;
+      if (value === undefined || value.byteLength === 0) {
+        if (++empty > MAX_REQUEST_BODY_EMPTY_CHUNKS) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, result: errorResult("payload_too_large", "payload_too_large") };
+        }
+        continue;
+      }
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});

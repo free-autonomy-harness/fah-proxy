@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Env } from "../src/config";
 import { handleRequest } from "../src/index";
+import { MAX_REQUEST_BODY_EMPTY_CHUNKS } from "../src/routes/secrets-write";
 import { PublicKeyCache } from "../src/sealed";
 import {
   TEST_INSTALLATION_TOKEN,
@@ -86,6 +87,35 @@ function put(
   headers: Record<string, string> = { "Content-Type": "application/json" },
 ): Promise<Response> {
   return call("PUT", `/v1/actions/secrets/${NAME}`, github, env, { body, headers });
+}
+
+function putStream(github: GithubFetch, body: ReadableStream<Uint8Array>): Promise<Response> {
+  const init: RequestInit & { duplex: "half" } = {
+    method: "PUT",
+    body,
+    duplex: "half",
+    headers: { "Content-Type": "application/json" },
+  };
+  return call("PUT", `/v1/actions/secrets/${NAME}`, github, writeEnv(), init);
+}
+
+function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
+  const iterator = chunks[Symbol.iterator]();
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const next = iterator.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+  });
+}
+
+function endlessEmptyChunks(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(0));
+    },
+  });
 }
 
 function callsTo(github: GithubFetch, predicate: (url: URL, init?: RequestInit) => boolean) {
@@ -399,6 +429,28 @@ describe("PUT /v1/actions/secrets/{name} (§8.3, §9.2, §10.2)", () => {
       writeEnv(),
       { fetchImpl: github.fetchImpl },
     );
+    expect(response.status).toBe(413);
+    expect(mintCalls(github)).toHaveLength(0);
+  });
+
+  it("rejects an endless stream of zero-length chunks instead of reading forever", async () => {
+    const github = world();
+    const response = await putStream(github, endlessEmptyChunks());
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ error: "payload_too_large" });
+    expect(mintCalls(github)).toHaveLength(0);
+  });
+
+  it("tolerates the empty-chunk budget before a valid body", async () => {
+    const empties = Array.from({ length: MAX_REQUEST_BODY_EMPTY_CHUNKS }, () => new Uint8Array(0));
+    const response = await putStream(world(), streamOf([...empties, new TextEncoder().encode(sealedBody())]));
+    expect(response.status).toBe(204);
+  });
+
+  it("rejects one zero-length chunk over the budget", async () => {
+    const github = world();
+    const empties = Array.from({ length: MAX_REQUEST_BODY_EMPTY_CHUNKS + 1 }, () => new Uint8Array(0));
+    const response = await putStream(github, streamOf([...empties, new TextEncoder().encode(sealedBody())]));
     expect(response.status).toBe(413);
     expect(mintCalls(github)).toHaveLength(0);
   });
