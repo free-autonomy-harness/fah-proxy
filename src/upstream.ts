@@ -26,12 +26,15 @@ export class UpstreamError extends Error {
 }
 
 export interface UpstreamRequest {
+  /** PR3a only issues "GET"; "PUT"/"DELETE" are forward-declared for PR3b writes. */
   method: "GET" | "PUT" | "DELETE";
   /** Path on api.github.com, always starting with exactly one "/". */
   path: string;
   /** Installation or user token. Never logged. */
   token: string;
+  /** Forward-declared for PR3b sealed writes; unused (and ignored) for GET. */
   body?: string;
+  /** Forward-declared for PR3b, paired with `body`; ignored for GET. */
   contentType?: string;
   /** Test seam; defaults to UPSTREAM_TIMEOUT_MS. */
   timeoutMs?: number;
