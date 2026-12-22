@@ -170,6 +170,73 @@ describe("AuditRecord (§13.2)", () => {
     expect(record.toEvent(502).reason).toBe("upstream_error");
   });
 
+  it("keeps the event with explicit markers when the clock is not finite", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const record = new AuditRecord("00000000-0000-4000-8000-000000000000", "GET", null, () => bad);
+      const event = record.toEvent(200);
+      expect(event.ts).toBe(new Date(0).toISOString());
+      expect(event.duration_ms).toBe(0);
+      expectSchema(event);
+    }
+  });
+
+  it("normalizes a non-finite http status instead of serializing null", () => {
+    const record = new AuditRecord("00000000-0000-4000-8000-000000000000", "GET", null, () => 1_000);
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const event = record.toEvent(bad);
+      expect(event.http_status).toBe(500);
+      expect(event.outcome).toBe("error");
+      expect(event.reason).toBe("internal_error");
+      expect(JSON.parse(JSON.stringify(event))).toEqual(event);
+      expectSchema(event);
+    }
+  });
+
+  it("keeps a caller-provided reason when the status is normalized", () => {
+    const record = new AuditRecord("00000000-0000-4000-8000-000000000000", "GET", null, () => 1_000);
+    record.setReason("upstream_error");
+    const event = record.toEvent(Number.NaN);
+    expect(event.http_status).toBe(500);
+    expect(event.reason).toBe("upstream_error");
+  });
+
+  it("emit writes one valid line even for non-finite values", () => {
+    const capture = captureConsole();
+    try {
+      const record = new AuditRecord("00000000-0000-4000-8000-000000000000", "GET", null, () => Number.NaN);
+      record.emit(Number.NaN);
+    } finally {
+      capture.restore();
+    }
+    expect(capture.lines).toHaveLength(1);
+    const line = capture.lines[0];
+    if (line === undefined) throw new Error("no audit event");
+    const event = JSON.parse(line) as AuditEvent;
+    expect(event.http_status).toBe(500);
+    expect(event.reason).toBe("internal_error");
+    expectSchema(event);
+  });
+
+  it("the token revoke event normalizes non-finite values too", () => {
+    const capture = captureConsole();
+    try {
+      const record = new AuditRecord("00000000-0000-4000-8000-000000000000", "DELETE", null, () => Number.POSITIVE_INFINITY);
+      record.emitTokenRevokeFailure(Number.NaN, Number.POSITIVE_INFINITY);
+    } finally {
+      capture.restore();
+    }
+    expect(capture.lines).toHaveLength(1);
+    const line = capture.lines[0];
+    if (line === undefined) throw new Error("no audit event");
+    const event = JSON.parse(line) as AuditEvent;
+    expect(event.ts).toBe(new Date(0).toISOString());
+    expect(event.duration_ms).toBe(0);
+    expect(event.upstream_status).toBeNull();
+    expect(event.http_status).toBe(500);
+    expect(event.reason).toBe("token_revoke_failed");
+    expectSchema(event);
+  });
+
   it("derives non-secret facts from route templates", () => {
     expect(routeFacts("GET /v1/actions/secrets/{name}")).toEqual({ resourceType: "secret", action: "read" });
     expect(routeFacts("PUT /v1/actions/secrets/{name}")).toEqual({ resourceType: "secret", action: "write" });

@@ -65,6 +65,39 @@ export interface RouteFacts {
   action: AuditAction;
 }
 
+/** The largest time value a Date can represent (ECMA-262). */
+const MAX_DATE_MS = 8.64e15;
+
+/**
+ * A clock is not trusted to be finite or in range: `new Date(NaN)` throws and
+ * `emit` would lose the whole event. Epoch is the explicit marker for an
+ * unusable timestamp; a valid clock is always emitted as-is.
+ */
+function safeTimestamp(ms: number): string {
+  const valid = Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS;
+  return new Date(valid ? ms : 0).toISOString();
+}
+
+/** Non-finite clocks must not leak NaN/Infinity into a field (JSON writes null). */
+function safeDurationMs(startMs: number, endMs: number): number {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0;
+  const duration = Math.round(endMs - startMs);
+  return Number.isFinite(duration) ? Math.max(0, duration) : 0;
+}
+
+/**
+ * A non-finite status would serialize as `null`, silently breaking the §13.2
+ * schema. It can only come from a bug, so it is normalized to the internal
+ * error status, keeping the event and its reason.
+ */
+function safeStatus(status: number): number {
+  return Number.isFinite(status) ? Math.trunc(status) : 500;
+}
+
+function safeUpstreamStatus(status: number | null): number | null {
+  return status !== null && !Number.isFinite(status) ? null : status;
+}
+
 /**
  * Non-secret facts derived from the matched route template. The route string
  * is always a template (`GET /v1/actions/secrets/{name}`), never a raw path.
@@ -176,9 +209,14 @@ export class AuditRecord {
   toEvent(httpStatus: number): AuditEvent {
     // A 2xx/3xx never carries a failure reason: the §13.2 enum has none for
     // success, and `resource_existed` exists only for DELETE secret.
-    const outcome: AuditOutcome = httpStatus >= 400 ? "error" : "ok";
+    const status = safeStatus(httpStatus);
+    const outcome: AuditOutcome = status >= 400 ? "error" : "ok";
+    const nowMs = this.now();
+    // An unusable status was normalized to 500: an error without a documented
+    // reason would be a half-filled event, so mark it internal_error.
+    const reason = outcome === "ok" ? null : (this.reason ?? (status !== httpStatus ? "internal_error" : null));
     return {
-      ts: new Date(this.now()).toISOString(),
+      ts: safeTimestamp(nowMs),
       request_id: this.requestId,
       route: this.route,
       method: this.method,
@@ -189,14 +227,14 @@ export class AuditRecord {
       resource_name: this.resourceName,
       action: this.action,
       outcome,
-      http_status: httpStatus,
-      upstream_status: this.upstreamStatus,
-      reason: outcome === "ok" ? null : this.reason,
+      http_status: status,
+      upstream_status: safeUpstreamStatus(this.upstreamStatus),
+      reason,
       key_id: this.keyId,
       policy_hash: this.policyHashValue,
       resource_existed: this.resourceExisted,
       result_count: this.resultCount,
-      duration_ms: Math.max(0, Math.round(this.now() - this.startedAtMs)),
+      duration_ms: safeDurationMs(this.startedAtMs, nowMs),
       cf_ray: this.cfRay,
     };
   }
@@ -216,8 +254,9 @@ export class AuditRecord {
    * DELETE status. It never replaces the request event's own reason.
    */
   emitTokenRevokeFailure(upstreamStatus: number | null, httpStatus: number): void {
+    const nowMs = this.now();
     const event: AuditEvent = {
-      ts: new Date(this.now()).toISOString(),
+      ts: safeTimestamp(nowMs),
       request_id: this.requestId,
       route: this.route,
       method: this.method,
@@ -228,14 +267,14 @@ export class AuditRecord {
       resource_name: null,
       action: "auth",
       outcome: "error",
-      http_status: httpStatus,
-      upstream_status: upstreamStatus,
+      http_status: safeStatus(httpStatus),
+      upstream_status: safeUpstreamStatus(upstreamStatus),
       reason: "token_revoke_failed",
       key_id: null,
       policy_hash: null,
       resource_existed: null,
       result_count: null,
-      duration_ms: Math.max(0, Math.round(this.now() - this.startedAtMs)),
+      duration_ms: safeDurationMs(this.startedAtMs, nowMs),
       cf_ray: this.cfRay,
     };
     try {
