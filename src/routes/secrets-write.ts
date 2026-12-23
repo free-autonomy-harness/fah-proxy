@@ -163,7 +163,7 @@ export async function handleSecretPut(
   if (keyLookup.key.keyId !== sealed.keyId) {
     return errorResult("key_mismatch", "key_mismatch", {
       extraBody: { key_id: keyLookup.key.keyId },
-      audit: { upstreamStatus: 200, keyId: keyLookup.key.keyId },
+      audit: { upstreamStatus: keyLookup.upstreamStatus, keyId: keyLookup.key.keyId },
     });
   }
 

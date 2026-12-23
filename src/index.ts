@@ -21,6 +21,7 @@ import {
   createAppJwtProvider,
   createInstallationIdProvider,
   createInstallationTokenProvider,
+  type RevokeOutcome,
 } from "./github-app";
 import { checkName } from "./names";
 import { capabilityForRoute, permissionsForCapability, type RouteCapability } from "./permissions";
@@ -199,14 +200,17 @@ async function runAppRoute(
     fetchImpl,
   });
 
-  // Known once the response is decided; the revoke callback reads it in the
+  // Known once the response is decided; the revoke records are emitted in the
   // `finally`, after the main path assigned it.
   let clientStatus = errorStatus("internal_error");
+  // A revoke can fail before the client response exists (mint retry); queue
+  // the outcomes so the separate audit record always carries the final status.
+  const revokeFailures: RevokeOutcome[] = [];
   const tokenProvider = createInstallationTokenProvider({
     installationIdProvider,
     jwtProvider,
     fetchImpl,
-    onRevokeFailure: (outcome) => audit.emitTokenRevokeFailure(outcome.upstreamStatus, clientStatus),
+    onRevokeFailure: (outcome) => revokeFailures.push(outcome),
   });
 
   try {
@@ -264,6 +268,9 @@ async function runAppRoute(
       await tokenProvider.dispose();
     } catch {
       // Bookkeeping only: the request outcome is already decided.
+    }
+    for (const outcome of revokeFailures) {
+      audit.emitTokenRevokeFailure(outcome.upstreamStatus, clientStatus);
     }
   }
 }
@@ -359,7 +366,7 @@ async function dispatchRequest(
   if (!auth.ok) {
     await settleQuietly("auth");
     const extra: ExtraHeaders = { ...corsHeaders };
-    if (auth.status === 401) extra["WWW-Authenticate"] = "Bearer";
+    if (errorStatus(auth.code) === 401) extra["WWW-Authenticate"] = "Bearer";
     return errorResponse(audit, auth.code, auth.reason, requestId, extra);
   }
   audit.setActor(auth.user.id, auth.user.login);

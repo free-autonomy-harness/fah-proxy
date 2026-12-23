@@ -18,6 +18,31 @@ import {
   validEnv,
 } from "./helpers";
 
+// §13.2 transcribed independently of the implementation: the schema test must
+// not pass just because the implementation and its own constant agree.
+const SPEC_AUDIT_FIELDS: readonly (keyof AuditEvent)[] = [
+  "ts",
+  "request_id",
+  "route",
+  "method",
+  "org",
+  "actor_id",
+  "actor_login",
+  "resource_type",
+  "resource_name",
+  "action",
+  "outcome",
+  "http_status",
+  "upstream_status",
+  "reason",
+  "key_id",
+  "policy_hash",
+  "resource_existed",
+  "result_count",
+  "duration_ms",
+  "cf_ray",
+];
+
 const ORG_PATH = `/orgs/${TEST_ORG}`;
 const VARIABLES_PATH = `${ORG_PATH}/actions/variables`;
 const SECRETS_PATH = `${ORG_PATH}/actions/secrets`;
@@ -93,7 +118,8 @@ async function oneEvent(run: () => Promise<Response>): Promise<{ event: AuditEve
 
 /** §13.2 schema: exact field set, types and nullability. */
 function expectSchema(event: AuditEvent): void {
-  expect(Object.keys(event).sort()).toEqual([...AUDIT_FIELDS].sort());
+  expect([...AUDIT_FIELDS].sort()).toEqual([...SPEC_AUDIT_FIELDS].sort());
+  expect(Object.keys(event).sort()).toEqual([...SPEC_AUDIT_FIELDS].sort());
   expect(new Date(event.ts).toISOString()).toBe(event.ts);
   expect(event.request_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   expect(typeof event.route).toBe("string");
@@ -125,6 +151,7 @@ function expectSchema(event: AuditEvent): void {
   } else {
     expect(event.outcome).toBe(event.http_status >= 400 ? "error" : "ok");
     if (event.outcome === "ok") expect(event.reason).toBeNull();
+    else expect(event.reason).not.toBeNull();
   }
 }
 

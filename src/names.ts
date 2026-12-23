@@ -37,16 +37,16 @@ export function canonicalizeName(raw: string): CanonicalName {
 
 export type CheckedName =
   | { ok: true; name: string }
-  | { ok: false; status: 400 | 403; code: "invalid_request" | "name_not_allowed"; reason: NameReason };
+  | { ok: false; code: "invalid_request" | "name_not_allowed"; reason: NameReason };
 
 /** §6.2 steps 1-8 for an incoming request name. */
 export function checkName(raw: string, allowlist: ReadonlySet<string>): CheckedName {
   const canonical = canonicalizeName(raw);
   if (!canonical.ok) {
-    return { ok: false, status: 400, code: "invalid_request", reason: canonical.reason };
+    return { ok: false, code: "invalid_request", reason: canonical.reason };
   }
   if (!allowlist.has(canonical.name)) {
-    return { ok: false, status: 403, code: "name_not_allowed", reason: "name_not_allowed" };
+    return { ok: false, code: "name_not_allowed", reason: "name_not_allowed" };
   }
   return { ok: true, name: canonical.name };
 }
