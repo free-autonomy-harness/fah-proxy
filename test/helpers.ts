@@ -28,6 +28,8 @@ export const TEST_ORG = "free-autonomy-harness";
 export const TEST_ORIGIN = "https://console.example.com";
 // Deliberately not shaped like a real credential: no provider prefix.
 export const TEST_TOKEN = "test-bearer-token-0123456789";
+export const TEST_INSTALLATION_ID = 424242;
+export const TEST_INSTALLATION_TOKEN = "test-installation-token-0123456789";
 
 /**
  * Token with an installation/refresh prefix, assembled at runtime so no
@@ -150,6 +152,11 @@ export interface GithubScript {
   user?: () => Response | Promise<Response>;
   members?: () => Response | Promise<Response>;
   membership?: () => Response | Promise<Response>;
+  installation?: () => Response | Promise<Response>;
+  mint?: () => Response | Promise<Response>;
+  revoke?: () => Response | Promise<Response>;
+  /** Everything after auth/App endpoints (the Actions API itself). */
+  upstream?: (url: URL, init?: RequestInit) => Response | Promise<Response>;
 }
 
 export interface GithubFetch {
@@ -174,6 +181,23 @@ export function createGithubFetch(script: GithubScript = {}): GithubFetch {
     if (/^\/orgs\/[^/]+\/memberships\/[^/]+$/.test(path)) {
       return script.membership ? script.membership() : jsonResponse({ state: "active", role: "admin" });
     }
+    if (path === `/orgs/${TEST_ORG}/installation`) {
+      return script.installation
+        ? script.installation()
+        : jsonResponse({ id: TEST_INSTALLATION_ID, account: { login: TEST_ORG, type: "Organization", id: 1 } });
+    }
+    if (request.method === "POST" && path === `/app/installations/${TEST_INSTALLATION_ID}/access_tokens`) {
+      return script.mint
+        ? script.mint()
+        : jsonResponse(
+            { token: TEST_INSTALLATION_TOKEN, expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString() },
+            201,
+          );
+    }
+    if (request.method === "DELETE" && path === "/installation/token") {
+      return script.revoke ? script.revoke() : new Response(null, { status: 204 });
+    }
+    if (script.upstream) return script.upstream(new URL(request.url), init);
     return jsonResponse({ message: "not found" }, 404);
   }) as typeof fetch;
   return { fetchImpl, calls };

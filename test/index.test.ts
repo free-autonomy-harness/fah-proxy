@@ -258,7 +258,7 @@ describe("routing after auth (§10.1)", () => {
     const github = createGithubFetch();
     for (const [method, path] of [
       ["GET", "/repositories"],
-      ["GET", "/v1/actions/variables"],
+      ["GET", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
       ["PUT", "/v1/actions/secrets/PROXY_SMOKE_1"],
       ["DELETE", "/v1/actions/secrets/PROXY_SMOKE_1"],
       ["POST", "/v1/whoami"],
