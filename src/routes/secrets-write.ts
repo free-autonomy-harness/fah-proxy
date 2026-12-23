@@ -1,0 +1,215 @@
+// Write routes for org-level Actions secrets (PROXY_V1 §8, §9, §10.2, §11.3).
+//
+//   PUT    /v1/actions/secrets/{name} -> sealed ciphertext only, policy-checked
+//   DELETE /v1/actions/secrets/{name} -> pre-GET then DELETE (idempotent by fact)
+//
+// Both routes are owner-only and exist only when PROXY_READ_ONLY is exactly
+// "false" (enforced in index.ts before any App token is minted, §10.4). The
+// Worker never sees plaintext: PUT accepts only `encrypted_value` + `key_id`
+// and validates them against a freshly fetched public key (§9.2).
+
+import { checkName } from "../names";
+import { checkSecretPolicy, type PolicyConfig } from "../policy";
+import type { SealedPayload } from "../sealed";
+import {
+  emptyResult,
+  errorResult,
+  lookupPublicKey,
+  mapUpstreamFailure,
+  requestUpstream,
+  upstreamErrorResult,
+  type RouteDeps,
+  type RouteResult,
+} from "./shared";
+
+/** §11.3: request body limit for PUT. */
+export const MAX_REQUEST_BODY_BYTES = 16 * 1024;
+
+function secretsPath(org: string): string {
+  return `/orgs/${encodeURIComponent(org)}/actions/secrets`;
+}
+
+// ---------------------------------------------------------------------------
+// Body limits and media type (§11.3).
+// ---------------------------------------------------------------------------
+
+/**
+ * `application/json` with optional parameters; a `charset`, when present,
+ * must be utf-8 (case-insensitive, optional quotes). Anything else -> 415.
+ */
+export function isJsonContentType(value: string | null): boolean {
+  if (value === null) return false;
+  const [mediaType, ...parameters] = value.split(";");
+  if (mediaType?.trim().toLowerCase() !== "application/json") return false;
+  for (const parameter of parameters) {
+    const equals = parameter.indexOf("=");
+    if (equals === -1) continue; // a bare parameter carries no charset
+    const name = parameter.slice(0, equals).trim().toLowerCase();
+    let parameterValue = parameter.slice(equals + 1).trim();
+    if (parameterValue.length >= 2 && parameterValue.startsWith('"') && parameterValue.endsWith('"')) {
+      parameterValue = parameterValue.slice(1, -1);
+    }
+    if (name === "charset" && parameterValue.toLowerCase() !== "utf-8") return false;
+  }
+  return true;
+}
+
+export type BodyReadResult = { ok: true; text: string } | { ok: false; result: RouteResult };
+
+/**
+ * Reads the request body with the 16 KiB cap, enforced both on the declared
+ * Content-Length (before reading) and while streaming. The body is never
+ * logged or stored.
+ */
+export async function readLimitedRequestBody(
+  request: Request,
+  maxBytes = MAX_REQUEST_BODY_BYTES,
+): Promise<BodyReadResult> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && /^[0-9]+$/u.test(declared) && Number(declared) > maxBytes) {
+    return { ok: false, result: errorResult(413, "payload_too_large", "payload_too_large") };
+  }
+  if (request.body === null) return { ok: true, text: "" };
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, result: errorResult(413, "payload_too_large", "payload_too_large") };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, result: errorResult(400, "invalid_request", "invalid_request") };
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+  } catch {
+    return { ok: false, result: errorResult(400, "invalid_request", "invalid_request") };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PUT
+// ---------------------------------------------------------------------------
+
+/**
+ * §8.3: the upstream PUT carries the configured policy, not just the
+ * ciphertext. Without `visibility` GitHub falls back to its default (`all`) on
+ * create and may reset an existing secret, so the reconciled policy would be
+ * checked but never applied. `selected_repository_ids` is sent only for
+ * `selected` (the API rejects it otherwise).
+ */
+export function secretPutBody(sealed: SealedPayload, policy: PolicyConfig): Record<string, unknown> {
+  return {
+    encrypted_value: sealed.encryptedValue,
+    key_id: sealed.keyId,
+    visibility: policy.visibility,
+    ...(policy.visibility === "selected"
+      ? { selected_repository_ids: [...policy.selectedRepositoryIds] }
+      : {}),
+  };
+}
+
+/**
+ * §9.2: policy check -> forced-fresh public key (cache ignored) -> key_id
+ * compare (409 with the current id on mismatch) -> upstream PUT. 201 and 204
+ * from GitHub both become the client's 204.
+ *
+ * `sealed` is already validated by the caller (before the token is minted,
+ * §11.1 step 5).
+ */
+export async function handleSecretPut(
+  deps: RouteDeps,
+  rawName: string,
+  sealed: SealedPayload,
+  policy: PolicyConfig,
+): Promise<RouteResult> {
+  const checked = checkName(rawName, deps.allowlist);
+  if (!checked.ok) return errorResult(checked.status, checked.code, checked.reason);
+
+  const policyVerdict = await checkSecretPolicy(deps, checked.name, policy);
+  if (!policyVerdict.ok) return policyVerdict.result;
+
+  const keyLookup = await lookupPublicKey(deps, "fresh");
+  if (!keyLookup.ok) return keyLookup.result;
+  if (keyLookup.key.keyId !== sealed.keyId) {
+    return errorResult(409, "key_mismatch", "key_mismatch", undefined, { key_id: keyLookup.key.keyId });
+  }
+
+  const call = await requestUpstream(deps, "PUT", `${secretsPath(deps.org)}/${encodeURIComponent(checked.name)}`, {
+    body: JSON.stringify(secretPutBody(sealed, policy)),
+    contentType: "application/json",
+  });
+  if (!call.ok) return call.result;
+
+  if (call.response.status === 201 || call.response.status === 204) {
+    return emptyResult(204, { reason: "updated" });
+  }
+  const failure = mapUpstreamFailure(call.response);
+  return failure ?? upstreamErrorResult();
+}
+
+// ---------------------------------------------------------------------------
+// DELETE
+// ---------------------------------------------------------------------------
+
+/**
+ * §10.2: pre-GET decides `existed`; the DELETE answer is interpreted against
+ * it. A 404 after a 200 is a race and becomes 502, never a fake 204.
+ */
+export async function handleSecretDelete(deps: RouteDeps, rawName: string): Promise<RouteResult> {
+  const checked = checkName(rawName, deps.allowlist);
+  if (!checked.ok) return errorResult(checked.status, checked.code, checked.reason);
+  const path = `${secretsPath(deps.org)}/${encodeURIComponent(checked.name)}`;
+
+  const pre = await requestUpstream(deps, "GET", path);
+  if (!pre.ok) return pre.result;
+  let existed: boolean;
+  if (pre.response.status === 404) {
+    existed = false;
+  } else {
+    const failure = mapUpstreamFailure(pre.response);
+    if (failure !== null) return failure;
+    // A 200 body is not needed: only existence matters here.
+    existed = true;
+  }
+
+  const deleted = await requestUpstream(deps, "DELETE", path);
+  if (!deleted.ok) return deleted.result;
+
+  if (deleted.response.status === 204) {
+    return emptyResult(204, { reason: "deleted", resourceExisted: existed });
+  }
+  if (deleted.response.status === 404) {
+    // The secret vanished between the pre-GET and the DELETE: report an
+    // upstream error instead of pretending the operation was clean. The
+    // audit keeps the fact that it existed (§10.2).
+    if (existed) {
+      return {
+        kind: "error",
+        status: 502,
+        code: "upstream_error",
+        reason: "upstream_error",
+        audit: { reason: "upstream_error", resourceExisted: true },
+      };
+    }
+    return emptyResult(204, { reason: "absent", resourceExisted: false });
+  }
+  const failure = mapUpstreamFailure(deleted.response);
+  return failure ?? upstreamErrorResult();
+}

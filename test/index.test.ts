@@ -259,14 +259,22 @@ describe("routing after auth (§10.1)", () => {
     for (const [method, path] of [
       ["GET", "/repositories"],
       ["GET", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
-      ["PUT", "/v1/actions/secrets/PROXY_SMOKE_1"],
-      ["DELETE", "/v1/actions/secrets/PROXY_SMOKE_1"],
       ["POST", "/v1/whoami"],
       ["GET", "/v1/whoami/"],
     ] as const) {
       const response = await handleRequest(bearerRequest(path, TEST_TOKEN, { method }), env, { fetchImpl: github.fetchImpl });
       expect(response.status, `${method} ${path}`).toBe(404);
       expect(((await response.json()) as { error: string }).error).toBe("not_found");
+    }
+
+    // Write routes exist but the proxy is read-only by default (§10.4).
+    for (const [method, path] of [
+      ["PUT", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
+      ["DELETE", "/v1/actions/secrets/NVIDIA_API_KEY_1"],
+    ] as const) {
+      const response = await handleRequest(bearerRequest(path, TEST_TOKEN, { method }), env, { fetchImpl: github.fetchImpl });
+      expect(response.status, `${method} ${path}`).toBe(403);
+      expect(((await response.json()) as { error: string }).error).toBe("read_only");
     }
   });
 });

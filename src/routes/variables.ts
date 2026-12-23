@@ -16,8 +16,8 @@ import {
   mapUpstreamFailure,
   requestUpstream,
   upstreamErrorResult,
-  type ReadRouteDeps,
-  type ReadRouteResult,
+  type RouteDeps,
+  type RouteResult,
   type UpstreamListPage,
 } from "./shared";
 
@@ -33,7 +33,7 @@ function parseVariablesPage(body: unknown): UpstreamListPage | null {
   return { totalCount: total, items: body.variables };
 }
 
-export async function handleVariablesList(deps: ReadRouteDeps): Promise<ReadRouteResult> {
+export async function handleVariablesList(deps: RouteDeps): Promise<RouteResult> {
   const collected = await collectUpstreamList(deps, variablesPath(deps.org), parseVariablesPage);
   if (!collected.ok) return collected.result;
   const entries = filterResourceEntries(collected.items, deps.allowlist);
@@ -41,7 +41,7 @@ export async function handleVariablesList(deps: ReadRouteDeps): Promise<ReadRout
   return jsonResult(200, { variables: entries, count: entries.length });
 }
 
-export async function handleVariableGet(deps: ReadRouteDeps, rawName: string): Promise<ReadRouteResult> {
+export async function handleVariableGet(deps: RouteDeps, rawName: string): Promise<RouteResult> {
   const checked = checkName(rawName, deps.allowlist);
   if (!checked.ok) return errorResult(checked.status, checked.code, checked.reason);
 
