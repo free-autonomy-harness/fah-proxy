@@ -60,6 +60,23 @@ function fakeClock(startMs = START_MS) {
 
 type Clock = ReturnType<typeof fakeClock>;
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+/** A promise the test resolves by hand, to hold an in-flight mint open. */
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function b64urlToBytes(segment: string): Uint8Array {
   const padded = segment.replace(/-/gu, "+").replace(/_/gu, "/") + "=".repeat((4 - (segment.length % 4)) % 4);
   return new Uint8Array(Buffer.from(padded, "base64"));
@@ -625,12 +642,13 @@ describe("per-request installation token (§7.3)", () => {
     expect(app.revokeCalls()).toBe(2);
   });
 
-  it("mints again after dispose (no cross-request reuse)", async () => {
+  it("closes the holder on dispose: get() rejects instead of minting again", async () => {
     const { app, provider } = createProvider();
     await provider.get(SECRETS_READ);
     await provider.dispose();
-    await provider.get(SECRETS_READ);
-    expect(app.mintCalls()).toBe(2);
+    const error = await provider.get(SECRETS_READ).catch((caught: unknown) => caught);
+    expectAppAuthError(error, "internal_error", null);
+    expect(app.mintCalls()).toBe(1);
   });
 
   it("reports a failed revoke without throwing or changing the token result", async () => {
@@ -681,6 +699,84 @@ describe("per-request installation token (§7.3)", () => {
     await provider.get(SECRETS_READ);
     expect(await provider.dispose()).toEqual([{ ok: false, upstreamStatus: 200 }]);
     expect(failures).toHaveLength(1);
+  });
+
+  it("waits for an in-flight mint on dispose and revokes its token exactly once", async () => {
+    const mintStarted = deferred<void>();
+    const mintGate = deferred<Response>();
+    const { app, provider } = createProvider({
+      mint: () => {
+        mintStarted.resolve();
+        return mintGate.promise;
+      },
+    });
+    const first = provider.get(SECRETS_READ);
+    const second = provider.get(SECRETS_READ); // shares the same mint
+    await mintStarted.promise;
+
+    // dispose() starts while the mint is still in flight.
+    const disposing = provider.dispose();
+    mintGate.resolve(
+      jsonResponse({ token: TOKEN_CANARY, expires_at: new Date(START_MS + 3_600_000).toISOString() }, 201),
+    );
+
+    // No caller is handed the token after dispose() started...
+    const errors = await Promise.all([first, second].map((get) => get.catch((caught: unknown) => caught)));
+    for (const error of errors) expectAppAuthError(error, "internal_error", null);
+    // ...but dispose() waited for it and revoked it exactly once.
+    expect(await disposing).toEqual([{ ok: true, upstreamStatus: 204 }]);
+    expect(app.revokeCalls()).toBe(1);
+    // Nothing is left in the cache: a second dispose has nothing to revoke.
+    expect(await provider.dispose()).toEqual([]);
+    expect(app.revokeCalls()).toBe(1);
+  });
+
+  it("settles dispose when the in-flight mint fails", async () => {
+    const mintStarted = deferred<void>();
+    const mintGate = deferred<Response>();
+    const { provider } = createProvider({
+      mint: () => {
+        mintStarted.resolve();
+        return mintGate.promise;
+      },
+    });
+    const getting = provider.get(SECRETS_READ);
+    await mintStarted.promise;
+    const disposing = provider.dispose();
+    mintGate.reject(new Error("network SECRET detail"));
+
+    const error = await getting.catch((caught: unknown) => caught);
+    expectAppAuthError(error, "upstream_error", null);
+    // The mint error belongs to get(); dispose() resolves with no revoke.
+    expect(await disposing).toEqual([]);
+    // The holder stays closed after the failed mint.
+    const after = await provider.get(SECRETS_READ).catch((caught: unknown) => caught);
+    expectAppAuthError(after, "internal_error", null);
+  });
+
+  it("is idempotent for repeated and concurrent dispose calls", async () => {
+    const { app, provider } = createProvider();
+    await provider.get(SECRETS_READ);
+    const [first, second] = await Promise.all([provider.dispose(), provider.dispose()]);
+    expect(first).toEqual([{ ok: true, upstreamStatus: 204 }]);
+    expect(second).toEqual([]);
+    expect(app.revokeCalls()).toBe(1);
+
+    expect(await provider.dispose()).toEqual([]);
+    expect(app.revokeCalls()).toBe(1);
+  });
+
+  it("rejects get() as soon as dispose starts, before the revoke finishes", async () => {
+    const revokeGate = deferred<Response>();
+    const { provider } = createProvider({ revoke: () => revokeGate.promise });
+    await provider.get(SECRETS_READ);
+
+    const disposing = provider.dispose();
+    const error = await provider.get(SECRETS_READ).catch((caught: unknown) => caught);
+    expectAppAuthError(error, "internal_error", null);
+
+    revokeGate.resolve(new Response(null, { status: 204 }));
+    expect(await disposing).toEqual([{ ok: true, upstreamStatus: 204 }]);
   });
 });
 
