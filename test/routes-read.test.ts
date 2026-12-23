@@ -130,6 +130,28 @@ describe("GET /v1/actions/variables (§6.4, §10.2)", () => {
     expect(actionCalls(github).map((call) => new URL(call.url).searchParams.get("page"))).toEqual(["1", "2"]);
   });
 
+  it("fails with 502 when total_count changes between pages", async () => {
+    const github = createGithubFetch({
+      upstream: (url) => {
+        if (url.pathname !== VARIABLES_PATH) return jsonResponse({}, 404);
+        const page = url.searchParams.get("page");
+        return page === "1"
+          ? jsonResponse({ total_count: 101, variables: Array.from({ length: 100 }, () => entry("X")) })
+          : jsonResponse({ total_count: 99, variables: [entry("Y")] });
+      },
+    });
+    const response = await callRead("/v1/actions/variables", github);
+    expect(response.status).toBe(502);
+  });
+
+  it("accepts exactly 1000 items (cap boundary)", async () => {
+    const github = createGithubFetch({
+      upstream: () => jsonResponse({ total_count: 1000, variables: Array.from({ length: 100 }, () => entry("X")) }),
+    });
+    const response = await callRead("/v1/actions/variables", github);
+    expect(response.status).toBe(200);
+  });
+
   it("fails with 502 instead of returning a truncated list over 1000 items", async () => {
     const github = createGithubFetch({
       upstream: () => jsonResponse({ total_count: 1001, variables: [] }),

@@ -17,6 +17,7 @@ describe("canonicalizeName (§6.2 steps 1-6)", () => {
 
   it.each([
     ["%252F", "double encoding"], // decode once -> "%2F", still contains %
+    ["%2541", "double-encoded A: decode-once leaves %41; decode-twice would yield A"],
     ["%2F", "decodes to /"],
     ["a/b", "slash"],
     ["_A", "must start with a letter"],
