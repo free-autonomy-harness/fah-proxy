@@ -78,6 +78,11 @@ const COMPILED: readonly CompiledRoute[] = ROUTES.map(compile);
  * be denied just because the PUT entry comes first.
  */
 export function matchPath(pathname: string): Route | null {
+  // An exact literal route wins over a template that happens to match the same
+  // segment (e.g. "public-key" also matches {name}): preflight must advertise
+  // only the methods of the resource that really lives at this path (§11.2).
+  const literal = COMPILED.find((entry) => entry.route.path === pathname);
+  if (literal !== undefined) return literal.route;
   let first: Route | null = null;
   const methods = new Set<string>();
   for (const entry of COMPILED) {

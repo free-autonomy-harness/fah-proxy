@@ -153,6 +153,15 @@ describe("read-only gate (§10.4)", () => {
   });
 });
 
+it("does not proxy the repositories subresource (404, no upstream call)", async () => {
+  const github = world();
+  const response = await call("GET", `/v1/actions/secrets/${NAME}/repositories`, github);
+  expect(response.status).toBe(404);
+  expect(
+    github.calls.filter((entry) => new URL(entry.url).pathname.startsWith(`${ORG_PATH}/actions/`)),
+  ).toHaveLength(0);
+});
+
 // ---------------------------------------------------------------------------
 // PUT
 // ---------------------------------------------------------------------------
