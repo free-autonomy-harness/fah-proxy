@@ -131,7 +131,8 @@ the same public key, JWT reuse capped at 8 minutes, installation account
 checking and the 1-hour cache (cleared on 401/404), exact permission objects
 per route (never `variables: write`), `expires_at` never sent on mint, one retry
 for a nearly expired token, in-request reuse only while >60s remain, revoke on
-dispose (idempotent) and revoke-failure reporting, fail-closed error mapping,
+dispose (idempotent, waits for in-flight mints, closes the holder) and
+revoke-failure reporting, fail-closed error mapping,
 and the absence of JWT/token/upstream-body leakage in logs and errors.
 
 The PR3a suite pins the read surface: the §6.2 name pipeline (single decode,

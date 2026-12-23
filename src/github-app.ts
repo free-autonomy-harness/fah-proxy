@@ -358,13 +358,27 @@ export async function revokeInstallationToken(
  * Per-request installation token holder. Create ONE instance per request and
  * call `dispose()` in `finally`: it revokes every token it minted.
  *
+ * Lifecycle contract:
+ * - `dispose()` closes the holder. It first waits for every in-flight mint to
+ *   settle (success or failure), so a token can never be stored after the
+ *   revoke pass, then revokes every minted token exactly once. It is
+ *   idempotent: a later call does not revoke again and resolves after the
+ *   first call finished, with an empty outcome list.
+ * - `get()` after `dispose()` has started rejects with
+ *   `AppAuthError("internal_error")` and never mints a new token. A `get()`
+ *   that was already in flight rejects the same way instead of handing out a
+ *   token that `dispose()` is about to revoke (that token is still revoked).
+ *
  * Reuse is allowed only inside that request and only while the token has at
  * least 60 seconds left (§7.3); there is deliberately no cross-request cache,
  * KV, DO storage or module-level variable for tokens.
  */
 export interface InstallationTokenProvider {
   get(permissions: InstallationPermissions): Promise<string>;
-  /** Revokes all minted tokens; idempotent. Returns one outcome per revoke. */
+  /**
+   * Waits for in-flight mints, revokes all minted tokens and closes the
+   * holder; idempotent. Returns one outcome per revoke of this call.
+   */
   dispose(): Promise<RevokeOutcome[]>;
 }
 
@@ -399,16 +413,62 @@ export function createInstallationTokenProvider(
   // One mint per permission set at a time: concurrent get() calls share the
   // promise, so a token can never be overwritten in `tokens` and leaked.
   const inFlight = new Map<string, Promise<MintedInstallationToken>>();
+  // Lifecycle: once dispose() starts, `disposed` closes get() and no new mint
+  // can begin. The dispose run waits for every in-flight mint before it drains
+  // `tokens`, so no token can land in the map after the drain.
+  let disposed = false;
+  let disposeRun: Promise<RevokeOutcome[]> | null = null;
+
+  const closedError = (): AppAuthError => new AppAuthError("internal_error");
+
+  const revokeAll = async (): Promise<RevokeOutcome[]> => {
+    const outcomes: RevokeOutcome[] = [];
+    // Drain until both the in-flight mints and the token cache are empty. A
+    // mint that settles during dispose stores its token before its `finally`
+    // clears `inFlight`, so re-checking after every settle cannot miss it.
+    for (;;) {
+      const pending = [...inFlight.values()];
+      if (pending.length > 0) {
+        // Never reject: a failed mint is reported to its get() caller only.
+        await Promise.allSettled(pending);
+        continue;
+      }
+      if (tokens.size === 0) return outcomes;
+      for (const [cacheKey, minted] of [...tokens]) {
+        // Drop first: exactly one revoke per token, even across repeated
+        // dispose() calls or a throwing callback.
+        tokens.delete(cacheKey);
+        const outcome = await revokeInstallationToken(minted.token, fetchImpl);
+        outcomes.push(outcome);
+        if (!outcome.ok) {
+          try {
+            options.onRevokeFailure?.(outcome);
+          } catch {
+            // A failing callback must never change the request outcome
+            // (dispose runs in `finally`); the revoke failure is already
+            // reported in `outcomes`.
+          }
+        }
+      }
+    }
+  };
 
   return {
     async get(permissions: InstallationPermissions): Promise<string> {
+      if (disposed) throw closedError();
       if (!isLeastPrivilegePermissions(permissions)) throw new AppAuthError("internal_error");
       const cacheKey = permissionsCacheKey(permissions);
       const cached = tokens.get(cacheKey);
       if (cached !== undefined && now() + TOKEN_EXPIRY_MARGIN_MS <= cached.expiresAtMs) return cached.token;
 
       const pending = inFlight.get(cacheKey);
-      if (pending !== undefined) return (await pending).token;
+      if (pending !== undefined) {
+        const minted = await pending;
+        // dispose() may have started while waiting: never hand out a token
+        // that it is about to revoke.
+        if (disposed) throw closedError();
+        return minted.token;
+      }
 
       const minting = (async (): Promise<MintedInstallationToken> => {
         const installationId = await options.installationIdProvider.get();
@@ -424,32 +484,25 @@ export function createInstallationTokenProvider(
       inFlight.set(cacheKey, minting);
       try {
         const minted = await minting;
+        // Store before the disposed check: dispose() must still see and revoke
+        // a token that will not be handed out.
         tokens.set(cacheKey, minted);
+        if (disposed) throw closedError();
         return minted.token;
       } finally {
         inFlight.delete(cacheKey);
       }
     },
 
-    async dispose(): Promise<RevokeOutcome[]> {
-      const outcomes: RevokeOutcome[] = [];
-      for (const [cacheKey, minted] of [...tokens]) {
-        // Drop first: dispose stays idempotent even if a revoke call throws
-        // in a future implementation.
-        tokens.delete(cacheKey);
-        const outcome = await revokeInstallationToken(minted.token, fetchImpl);
-        outcomes.push(outcome);
-        if (!outcome.ok) {
-          try {
-            options.onRevokeFailure?.(outcome);
-          } catch {
-            // A failing callback must never change the request outcome
-            // (dispose runs in `finally`); the revoke failure is already
-            // reported in `outcomes`.
-          }
-        }
+    dispose(): Promise<RevokeOutcome[]> {
+      if (disposeRun !== null) {
+        // A concurrent or repeated call: wait for the first run, revoke nothing
+        // more and keep the historical empty outcome list.
+        return disposeRun.then(() => []);
       }
-      return outcomes;
+      disposed = true;
+      disposeRun = revokeAll();
+      return disposeRun;
     },
   };
 }
