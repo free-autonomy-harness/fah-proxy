@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  UPSTREAM_MAX_EMPTY_CHUNKS,
   UPSTREAM_MAX_RESPONSE_BYTES,
   UpstreamError,
   fetchUpstream,
@@ -28,6 +29,25 @@ function scriptedFetch(
 
 function bytes(length: number): Uint8Array {
   return new Uint8Array(length).fill(0x61);
+}
+
+function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
+  const iterator = chunks[Symbol.iterator]();
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const next = iterator.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+  });
+}
+
+function endlessEmptyChunks(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(0));
+    },
+  });
 }
 
 describe("fixed origin (§3, §14 SSRF)", () => {
@@ -62,6 +82,28 @@ describe("response size limit (§11.3)", () => {
 
   it("rejects 1 MiB + 1 byte while streaming", async () => {
     const { fetchImpl } = scriptedFetch(() => new Response(bytes(UPSTREAM_MAX_RESPONSE_BYTES + 1)));
+    await expect(fetchUpstream(fetchImpl, { method: "GET", path: "/user", token: "t" })).rejects.toMatchObject({
+      code: "too_large",
+    });
+  });
+
+  it("rejects an endless stream of zero-length chunks instead of reading forever", async () => {
+    const { fetchImpl } = scriptedFetch(() => new Response(endlessEmptyChunks()));
+    await expect(fetchUpstream(fetchImpl, { method: "GET", path: "/user", token: "t" })).rejects.toMatchObject({
+      code: "too_large",
+    });
+  });
+
+  it("tolerates the empty-chunk budget before real bytes", async () => {
+    const empties = Array.from({ length: UPSTREAM_MAX_EMPTY_CHUNKS }, () => new Uint8Array(0));
+    const { fetchImpl } = scriptedFetch(() => new Response(streamOf([...empties, bytes(3)])));
+    const response = await fetchUpstream(fetchImpl, { method: "GET", path: "/user", token: "t" });
+    expect(response.body.length).toBe(3);
+  });
+
+  it("rejects one zero-length chunk over the budget", async () => {
+    const empties = Array.from({ length: UPSTREAM_MAX_EMPTY_CHUNKS + 1 }, () => new Uint8Array(0));
+    const { fetchImpl } = scriptedFetch(() => new Response(streamOf([...empties, bytes(3)])));
     await expect(fetchUpstream(fetchImpl, { method: "GET", path: "/user", token: "t" })).rejects.toMatchObject({
       code: "too_large",
     });

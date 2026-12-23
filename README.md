@@ -50,6 +50,14 @@ PUT so it is applied and not just checked, always re-reads the public key
 key is cached in memory for at most 120 s (`PUBLIC_KEY_CACHE_SECONDS`) on GET.
 DELETE does a pre-GET so a 404 race becomes 502, never a fake 204.
 
+**PR3c finishes the contract** (stacked on PR3b): `src/audit.ts` emits exactly
+one structured §13.2 event per request (20 allowed fields, explicit nulls,
+canonical names only, `policy_hash` = first 16 hex of SHA-256 over
+`visibility\nsorted(ids)` with numeric sorting; a failed token revoke is a
+separate `token_revoke_failed` event) and `src/errors.ts` is the single
+§10.3/§13.2 table: every error code has its documented status and only
+documented reasons, so no caller hardcodes a status.
+
 ## Layout
 
 ```
@@ -61,6 +69,8 @@ src/permissions.ts exact least-privilege permission object per route (§7.4)
 src/upstream.ts    fixed-origin client: manual redirects, timeout, 1 MiB cap (§11.3)
 src/sealed.ts      sealed payload validation, public-key cache (§9)
 src/policy.ts      visibility / selected-repositories reconciliation (§8.3)
+src/audit.ts       §13.2 structured audit event (allowed fields only)
+src/errors.ts      single §10.3 status + §13.2 reason table
 src/routes/        handlers for variables and secrets, read and write (§10)
 src/cors.ts        exact-origin CORS and preflight decisions (§11.2)
 src/rate-limit.ts  HMAC client key + Durable Object fixed-window limiter (§12)
@@ -134,6 +144,15 @@ validation (`key_id` numeric string, strict standard base64, 32 bytes), the
 §11.4 error mapping for reads (3xx/401/403/5xx → 502, 422 → 400, 429 and 403
 secondary → 503 with a capped `Retry-After`), per-route downscoped permissions,
 revocation in `finally`, and no token leakage.
+
+The PR3c suite pins the final contract: the §10.3→§13.2 table (every code,
+every reason, no invented pair), the exact audit field set with its
+nullability, `policy_hash` numeric sorting, one event per request,
+`resource_existed` on DELETE, a separate `token_revoke_failed` event, and
+that no log line ever carries a token, salt, value, ciphertext, public key or
+raw name. The URL-safe base64 rejection in the sealed-box roundtrip is
+deterministic (the previous random ciphertext could contain no `+`/`/` and
+make the test flaky).
 
 ## Owner-only steps (deploy)
 

@@ -5,6 +5,7 @@
 // headers. Keeping this here avoids a circular import between the route
 // modules and index.ts.
 
+import type { AuditReason, ErrorCode } from "../errors";
 import { canonicalizeName } from "../names";
 import { isRecord, PublicKeyCache, validatePublicKeyBody, type PublicKey } from "../sealed";
 import {
@@ -15,10 +16,19 @@ import {
   type UpstreamResponse,
 } from "../upstream";
 
-/** Audit-relevant facts of a route result; consumed by PR3c's audit module. */
+/**
+ * Non-secret facts a route reports for the §13.2 audit event. The Worker
+ * entry owns the event; routes only fill what they observed.
+ */
 export interface RouteAudit {
-  reason: string;
+  /** Last (or failing) upstream status, written as-is when known. */
+  upstreamStatus?: number | null;
+  /** String key id, e.g. the current one on key_mismatch. */
+  keyId?: string | null;
+  /** Only for DELETE secret: pre-GET existence (§10.2). */
   resourceExisted?: boolean;
+  /** Number of entries returned by a list route. */
+  resultCount?: number;
 }
 
 export type RouteResult =
@@ -26,9 +36,8 @@ export type RouteResult =
   | { kind: "empty"; status: number; audit?: RouteAudit }
   | {
       kind: "error";
-      status: number;
-      code: string;
-      reason: string;
+      code: ErrorCode;
+      reason: AuditReason;
       retryAfter?: number;
       /** Extra non-secret body fields, e.g. key_id for key_mismatch (§10.2). */
       extraBody?: Record<string, string>;
@@ -64,25 +73,31 @@ export function emptyResult(status: number, audit?: RouteAudit): RouteResult {
 }
 
 export function errorResult(
-  status: number,
-  code: string,
-  reason: string,
-  retryAfter?: number,
-  extraBody?: Record<string, string>,
+  code: ErrorCode,
+  reason: AuditReason,
+  options: { retryAfter?: number; extraBody?: Record<string, string>; audit?: RouteAudit } = {},
 ): RouteResult {
-  const result: RouteResult = { kind: "error", status, code, reason };
-  if (retryAfter !== undefined) result.retryAfter = retryAfter;
-  if (extraBody !== undefined) result.extraBody = extraBody;
+  const result: RouteResult = { kind: "error", code, reason };
+  if (options.retryAfter !== undefined) result.retryAfter = options.retryAfter;
+  if (options.extraBody !== undefined) result.extraBody = options.extraBody;
+  if (options.audit !== undefined) result.audit = options.audit;
   return result;
 }
 
-export function upstreamErrorResult(): RouteResult {
-  return errorResult(502, "upstream_error", "upstream_error");
+export function upstreamErrorResult(audit?: RouteAudit): RouteResult {
+  return errorResult("upstream_error", "upstream_error", audit === undefined ? {} : { audit });
 }
 
 export function listTruncatedResult(): RouteResult {
-  return errorResult(502, "upstream_error", "list_truncated");
+  // The list was read from a 200 answer but cannot be returned complete.
+  return errorResult("upstream_error", "list_truncated", { audit: { upstreamStatus: 200 } });
 }
+
+export function policyMismatchResult(): RouteResult {
+  // The policy GET (and maybe the repositories pages) answered 200.
+  return errorResult("policy_mismatch", "policy_mismatch", { audit: { upstreamStatus: 200 } });
+}
+
 
 /**
  * Maps a non-2xx upstream answer to the client code (§10.3, §11.4):
@@ -90,17 +105,21 @@ export function listTruncatedResult(): RouteResult {
  *   403 secondary or 429        -> 503 upstream_rate_limited + Retry-After (cap 60)
  *   422                         -> 400 invalid_request
  *   404                         -> per route: client 404 or 502
- * Returns null for 2xx.
+ * Returns null for 2xx. The upstream status is kept for the audit.
  */
 export function mapUpstreamFailure(response: UpstreamResponse, notFound: "not_found" | "upstream_error" = "upstream_error"): RouteResult | null {
   const { status, headers } = response;
   if (status >= 200 && status < 300) return null;
+  const audit: RouteAudit = { upstreamStatus: status };
   if (status === 429 || isSecondaryRateLimit(status, headers)) {
-    return errorResult(503, "upstream_rate_limited", "upstream_rate_limited", upstreamRetryAfter(headers));
+    return errorResult("upstream_rate_limited", "upstream_rate_limited", {
+      retryAfter: upstreamRetryAfter(headers),
+      audit,
+    });
   }
-  if (status === 404 && notFound === "not_found") return errorResult(404, "not_found", "not_found");
-  if (status === 422) return errorResult(400, "invalid_request", "invalid_request");
-  return upstreamErrorResult();
+  if (status === 404 && notFound === "not_found") return errorResult("not_found", "not_found", { audit });
+  if (status === 422) return errorResult("invalid_request", "invalid_request", { audit });
+  return errorResult("upstream_error", "upstream_error", { audit });
 }
 
 export type UpstreamCall = { ok: true; response: UpstreamResponse } | { ok: false; result: RouteResult };
@@ -134,7 +153,9 @@ export function decodeJson(response: UpstreamResponse): DecodedJson {
 // Public key lookup (§9.2, §9.3).
 // ---------------------------------------------------------------------------
 
-export type PublicKeyLookup = { ok: true; key: PublicKey } | { ok: false; result: RouteResult };
+export type PublicKeyLookup =
+  | { ok: true; key: PublicKey; upstreamStatus: number | null }
+  | { ok: false; result: RouteResult };
 
 /** Carries the already-mapped route error through the cache fetcher. */
 class PublicKeyFetchError extends Error {
@@ -156,8 +177,8 @@ async function fetchPublicKey(deps: RouteDeps): Promise<PublicKeyLookup> {
   const decoded = decodeJson(call.response);
   if (!decoded.ok) return { ok: false, result: decoded.result };
   const key = validatePublicKeyBody(decoded.value);
-  if (key === null) return { ok: false, result: upstreamErrorResult() };
-  return { ok: true, key };
+  if (key === null) return { ok: false, result: upstreamErrorResult({ upstreamStatus: call.response.status }) };
+  return { ok: true, key, upstreamStatus: call.response.status };
 }
 
 /**
@@ -165,9 +186,12 @@ async function fetchPublicKey(deps: RouteDeps): Promise<PublicKeyLookup> {
  * PUBLIC_KEY_CACHE_SECONDS old; `fresh` always goes upstream (PUT, §9.2 step 5).
  */
 export async function lookupPublicKey(deps: RouteDeps, mode: "cached" | "fresh"): Promise<PublicKeyLookup> {
+  // Null when the key came from the in-memory cache: no upstream call was made.
+  let fetchedStatus: number | null = null;
   const fetcher = async (): Promise<PublicKey> => {
     const lookup = await fetchPublicKey(deps);
     if (!lookup.ok) throw new PublicKeyFetchError(lookup.result);
+    fetchedStatus = lookup.upstreamStatus;
     return lookup.key;
   };
   try {
@@ -175,7 +199,7 @@ export async function lookupPublicKey(deps: RouteDeps, mode: "cached" | "fresh")
       mode === "fresh"
         ? await deps.publicKeyCache.refresh(fetcher)
         : await deps.publicKeyCache.get(deps.publicKeyCacheSeconds, fetcher);
-    return { ok: true, key };
+    return { ok: true, key, upstreamStatus: fetchedStatus };
   } catch (error) {
     if (error instanceof PublicKeyFetchError) return { ok: false, result: error.result };
     return { ok: false, result: upstreamErrorResult() };
@@ -195,7 +219,9 @@ export interface UpstreamListPage {
   items: unknown[];
 }
 
-export type CollectedUpstreamList = { ok: true; items: unknown[] } | { ok: false; result: RouteResult };
+export type CollectedUpstreamList =
+  | { ok: true; items: unknown[]; upstreamStatus: number }
+  | { ok: false; result: RouteResult };
 
 /**
  * Reads all pages (`per_page=100`) of an upstream list, up to 1000 items.
@@ -209,12 +235,14 @@ export async function collectUpstreamList(
 ): Promise<CollectedUpstreamList> {
   const items: unknown[] = [];
   let totalCount: number | null = null;
+  let lastStatus = 0;
 
   for (let page = 1; page <= UPSTREAM_LIST_MAX_PAGES; page++) {
     const call = await requestUpstream(deps, "GET", `${path}?per_page=${UPSTREAM_LIST_PAGE_SIZE}&page=${page}`);
     if (!call.ok) return { ok: false, result: call.result };
     const failure = mapUpstreamFailure(call.response);
     if (failure !== null) return { ok: false, result: failure };
+    lastStatus = call.response.status;
 
     const decoded = decodeJson(call.response);
     if (!decoded.ok) return { ok: false, result: decoded.result };
@@ -236,7 +264,7 @@ export async function collectUpstreamList(
   }
 
   if (totalCount === null || items.length < totalCount) return { ok: false, result: listTruncatedResult() };
-  return { ok: true, items };
+  return { ok: true, items, upstreamStatus: lastStatus };
 }
 
 export interface ResourceEntry {

@@ -55,20 +55,19 @@ describe("checkName (§6.2 steps 7-8)", () => {
 
   it("is exact: no wildcard, prefix or suffix matching", () => {
     for (const raw of ["NVIDIA_API_KEY", "NVIDIA_API_KEY_10", "NVIDIA_API_KEY_1_X", "OTHER"]) {
-      expect(checkName(raw, ALLOWLIST)).toMatchObject({ ok: false, status: 403, code: "name_not_allowed" });
+      expect(checkName(raw, ALLOWLIST)).toMatchObject({ ok: false, code: "name_not_allowed" });
     }
   });
 
   it("an empty allowlist denies every name", () => {
     expect(checkName("NVIDIA_API_KEY_1", new Set())).toMatchObject({
       ok: false,
-      status: 403,
       code: "name_not_allowed",
     });
   });
 
-  it("maps invalid names to 400 invalid_request", () => {
-    expect(checkName("1A", ALLOWLIST)).toMatchObject({ ok: false, status: 400, code: "invalid_request" });
-    expect(checkName("%252F", ALLOWLIST)).toMatchObject({ ok: false, status: 400, code: "invalid_request" });
+  it("maps invalid names to invalid_request", () => {
+    expect(checkName("1A", ALLOWLIST)).toMatchObject({ ok: false, code: "invalid_request" });
+    expect(checkName("%252F", ALLOWLIST)).toMatchObject({ ok: false, code: "invalid_request" });
   });
 });

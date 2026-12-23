@@ -36,12 +36,18 @@ export async function handleSecretsList(deps: RouteDeps): Promise<RouteResult> {
   const collected = await collectUpstreamList(deps, secretsPath(deps.org), parseSecretsPage);
   if (!collected.ok) return collected.result;
   const entries = filterResourceEntries(collected.items, deps.allowlist);
-  if (entries === null) return upstreamErrorResult();
-  return jsonResult(200, { secrets: entries, count: entries.length });
+  if (entries === null) return upstreamErrorResult({ upstreamStatus: collected.upstreamStatus });
+  return jsonResult(200, { secrets: entries, count: entries.length }, undefined, {
+    resultCount: entries.length,
+    upstreamStatus: collected.upstreamStatus,
+  });
 }
 
 export async function handlePublicKey(deps: RouteDeps): Promise<RouteResult> {
   const lookup = await lookupPublicKey(deps, "cached");
   if (!lookup.ok) return lookup.result;
-  return jsonResult(200, { key_id: lookup.key.keyId, key: lookup.key.key });
+  return jsonResult(200, { key_id: lookup.key.keyId, key: lookup.key.key }, undefined, {
+    keyId: lookup.key.keyId,
+    upstreamStatus: lookup.upstreamStatus,
+  });
 }

@@ -7,7 +7,16 @@
 // `selected`, the exact set of repository ids). A policy that cannot be
 // verified completely is never a pass.
 
-import { decodeJson, isRecord, mapUpstreamFailure, requestUpstream, upstreamErrorResult, type RouteDeps, type RouteResult } from "./routes/shared";
+import {
+  decodeJson,
+  isRecord,
+  mapUpstreamFailure,
+  policyMismatchResult,
+  requestUpstream,
+  upstreamErrorResult,
+  type RouteDeps,
+  type RouteResult,
+} from "./routes/shared";
 
 export interface PolicyConfig {
   visibility: "all" | "private" | "selected";
@@ -19,10 +28,6 @@ export type PolicyVerdict = { ok: true } | { ok: false; result: RouteResult };
 const POLICY_PAGE_SIZE = 100;
 const POLICY_MAX_REPOSITORIES = 1000;
 const POLICY_MAX_PAGES = POLICY_MAX_REPOSITORIES / POLICY_PAGE_SIZE;
-
-function policyMismatch(): RouteResult {
-  return { kind: "error", status: 409, code: "policy_mismatch", reason: "policy_mismatch" };
-}
 
 function sameIdSet(actual: ReadonlySet<number>, expected: readonly number[]): boolean {
   const wanted = new Set(expected);
@@ -73,7 +78,7 @@ async function readSelectedRepositoryIds(
     }
     if (totalCount === null) {
       totalCount = body.total_count;
-      if (totalCount > POLICY_MAX_REPOSITORIES) return { ok: false, result: policyMismatch() };
+      if (totalCount > POLICY_MAX_REPOSITORIES) return { ok: false, result: policyMismatchResult() };
     } else if (body.total_count !== totalCount) {
       return { ok: false, result: upstreamErrorResult() };
     }
@@ -127,13 +132,13 @@ export async function checkSecretPolicy(
   if (liveVisibility === "selected") {
     // A deterministic visibility mismatch is decided before the id pages are
     // read: an endpoint failure must not turn 409 into 502.
-    if (policy.visibility !== "selected") return { ok: false, result: policyMismatch() };
+    if (policy.visibility !== "selected") return { ok: false, result: policyMismatchResult() };
     const repositories = await readSelectedRepositoryIds(deps, secretPath);
     if (!repositories.ok) return { ok: false, result: repositories.result };
-    if (!sameIdSet(repositories.ids, policy.selectedRepositoryIds)) return { ok: false, result: policyMismatch() };
+    if (!sameIdSet(repositories.ids, policy.selectedRepositoryIds)) return { ok: false, result: policyMismatchResult() };
     return { ok: true };
   }
 
-  if (liveVisibility !== policy.visibility) return { ok: false, result: policyMismatch() };
+  if (liveVisibility !== policy.visibility) return { ok: false, result: policyMismatchResult() };
   return { ok: true };
 }
