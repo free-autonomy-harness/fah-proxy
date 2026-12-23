@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: the test job only reads the repository (checkout) and runs
+# Node locally. It never writes to GitHub, so every other scope stays denied.
 permissions:
   contents: read
 
