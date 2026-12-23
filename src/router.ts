@@ -69,44 +69,78 @@ function compile(route: Route): CompiledRoute {
   return { route, pattern: new RegExp(`^/${segments.join("/")}$`, "u"), paramNames };
 }
 
-const COMPILED: readonly CompiledRoute[] = ROUTES.map(compile);
-
 /**
- * Exact path match, independent of method (used by OPTIONS preflight). The
- * methods of every route sharing the path are merged: PUT and DELETE live on
- * the same `/v1/actions/secrets/{name}` path, and a DELETE preflight must not
- * be denied just because the PUT entry comes first.
+ * Merges routes that matched one path into the single Route preflight/CORS
+ * sees: the first match in declaration order keeps `id`/`path` (its identity),
+ * while `methods` is the union in declaration order. Several routes may share
+ * one path -- one per method, literal or template -- and advertising only the
+ * first one's methods would deny the others.
  */
-export function matchPath(pathname: string): Route | null {
-  // An exact literal route wins over a template that happens to match the same
-  // segment (e.g. "public-key" also matches {name}): preflight must advertise
-  // only the methods of the resource that really lives at this path (§11.2).
-  const literal = COMPILED.find((entry) => entry.route.path === pathname);
-  if (literal !== undefined) return literal.route;
-  let first: Route | null = null;
-  const methods = new Set<string>();
-  for (const entry of COMPILED) {
-    if (!entry.pattern.test(pathname)) continue;
-    first ??= entry.route;
-    for (const method of entry.route.methods) methods.add(method);
+function mergeRoutes(first: Route, rest: readonly Route[]): Route {
+  const methods = new Set<string>(first.methods);
+  for (const route of rest) {
+    for (const method of route.methods) methods.add(method);
   }
-  if (first === null) return null;
   if (methods.size === first.methods.length) return first;
   return { id: first.id, path: first.path, methods: [...methods] };
 }
 
-/** Exact method+path match. Unknown method on a known path is still 404. */
+export interface Router {
+  readonly routes: readonly Route[];
+  /**
+   * Exact path match, independent of method (used by OPTIONS preflight and
+   * CORS). An exact literal route wins over a template that happens to match
+   * the same segment (e.g. "public-key" also matches {name}): preflight must
+   * advertise only the methods of the resource that really lives at this path
+   * (§11.2). Within each kind, routes sharing the path are merged: every
+   * method served at that path is advertised, in declaration order.
+   */
+  matchPath(pathname: string): Route | null;
+  /** Exact method+path match. Unknown method on a known path is still 404. */
+  matchRoute(method: string, pathname: string): RouteMatch | null;
+}
+
+export function createRouter(routes: readonly Route[]): Router {
+  const compiled: readonly CompiledRoute[] = routes.map(compile);
+  return {
+    routes,
+    matchPath(pathname: string): Route | null {
+      const literals = compiled.filter((entry) => entry.route.path === pathname);
+      const literalFirst = literals[0]?.route;
+      if (literalFirst !== undefined) {
+        return mergeRoutes(literalFirst, literals.slice(1).map((entry) => entry.route));
+      }
+      const matches = compiled.filter((entry) => entry.pattern.test(pathname));
+      const matchFirst = matches[0]?.route;
+      if (matchFirst === undefined) return null;
+      return mergeRoutes(matchFirst, matches.slice(1).map((entry) => entry.route));
+    },
+    matchRoute(method: string, pathname: string): RouteMatch | null {
+      const upper = method.toUpperCase();
+      // Declaration order is the tie-breaker: the first route that lists the
+      // method and whose pattern matches wins, so duplicate method+path entries
+      // resolve deterministically to the earliest one.
+      for (const entry of compiled) {
+        if (!entry.route.methods.includes(upper)) continue;
+        const match = entry.pattern.exec(pathname);
+        if (match === null) continue;
+        const params: Record<string, string> = {};
+        for (let i = 0; i < entry.paramNames.length; i++) {
+          params[entry.paramNames[i] as string] = match[i + 1] ?? "";
+        }
+        return { route: entry.route, params };
+      }
+      return null;
+    },
+  };
+}
+
+const DEFAULT_ROUTER: Router = createRouter(ROUTES);
+
+export function matchPath(pathname: string): Route | null {
+  return DEFAULT_ROUTER.matchPath(pathname);
+}
+
 export function matchRoute(method: string, pathname: string): RouteMatch | null {
-  const upper = method.toUpperCase();
-  for (const entry of COMPILED) {
-    if (!entry.route.methods.includes(upper)) continue;
-    const match = entry.pattern.exec(pathname);
-    if (match === null) continue;
-    const params: Record<string, string> = {};
-    for (let i = 0; i < entry.paramNames.length; i++) {
-      params[entry.paramNames[i] as string] = match[i + 1] ?? "";
-    }
-    return { route: entry.route, params };
-  }
-  return null;
+  return DEFAULT_ROUTER.matchRoute(method, pathname);
 }

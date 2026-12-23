@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ROUTES, matchPath, matchRoute } from "../src/router";
+import { ROUTES, createRouter, matchPath, matchRoute } from "../src/router";
 
 describe("router (§10.1)", () => {
   it("matches exact method+path", () => {
@@ -74,5 +74,53 @@ describe("router (§10.1)", () => {
   it("merges the methods of routes sharing a path for preflight", () => {
     // PUT and DELETE share /v1/actions/secrets/{name}; both must be allowed.
     expect([...(matchPath("/v1/actions/secrets/NAME")?.methods ?? [])].sort()).toEqual(["DELETE", "PUT"]);
+  });
+
+  it("keeps a literal path ahead of a template that also matches it", () => {
+    // "public-key" also matches {name}; preflight must not advertise PUT/DELETE.
+    expect(matchPath("/v1/actions/secrets/public-key")?.methods).toEqual(["GET"]);
+  });
+});
+
+describe("literal routes sharing a path (review nit #4)", () => {
+  const shared = createRouter([
+    { id: "GET /shared", path: "/shared", methods: ["GET"] },
+    { id: "PUT /shared", path: "/shared", methods: ["PUT"] },
+  ]);
+
+  it("merges the methods of literal routes sharing a path", () => {
+    // Before: the first literal entry won and PUT was never advertised.
+    expect(shared.matchPath("/shared")?.methods).toEqual(["GET", "PUT"]);
+  });
+
+  it("matches the method-specific literal route for GET and PUT", () => {
+    expect(shared.matchRoute("GET", "/shared")?.route.id).toBe("GET /shared");
+    expect(shared.matchRoute("PUT", "/shared")?.route.id).toBe("PUT /shared");
+    expect(shared.matchRoute("put", "/shared")?.route.id).toBe("PUT /shared");
+  });
+
+  it("keeps the 404 contract for a method no literal route serves", () => {
+    expect(shared.matchRoute("DELETE", "/shared")).toBeNull();
+    expect(shared.matchRoute("POST", "/shared")).toBeNull();
+    // Preflight stays method-independent: the path itself is still known.
+    expect(shared.matchPath("/shared")?.methods).toEqual(["GET", "PUT"]);
+  });
+
+  it("merges literal and template routes independently", () => {
+    const mixed = createRouter([
+      { id: "GET /things", path: "/things", methods: ["GET"] },
+      { id: "GET /things/{id}", path: "/things/{id}", methods: ["GET"] },
+      { id: "PUT /things/{id}", path: "/things/{id}", methods: ["PUT"] },
+    ]);
+    // Literal wins for its exact path and does not inherit template methods.
+    expect(mixed.matchPath("/things")?.methods).toEqual(["GET"]);
+    expect([...(mixed.matchPath("/things/x")?.methods ?? [])].sort()).toEqual(["GET", "PUT"]);
+  });
+
+  it("does not change the behavior of the shipped ROUTES", () => {
+    expect(matchPath("/health")?.id).toBe("GET /health");
+    expect(matchPath("/v1/whoami")?.methods).toEqual(["GET"]);
+    expect(matchRoute("GET", "/health")?.route.id).toBe("GET /health");
+    expect(matchRoute("GET", "/v1/whoami")?.params).toEqual({});
   });
 });
