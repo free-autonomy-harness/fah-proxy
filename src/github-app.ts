@@ -16,6 +16,13 @@
 
 import { GITHUB_API } from "./auth";
 import {
+  LimitedFetchError,
+  fetchLimited,
+  parseJsonBody,
+  type FetchLimits,
+  type LimitedFetchResponse,
+} from "./limited-fetch";
+import {
   isLeastPrivilegePermissions,
   type InstallationPermissions,
 } from "./permissions";
@@ -81,6 +88,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export interface AppJwtProvider {
   /** A valid App JWT; reuses the previous one for at most 8 minutes. */
   get(): Promise<string>;
+  /** Drops the cached JWT so the next get() signs a fresh one (on 401/404). */
+  clear(): void;
 }
 
 export interface AppJwtProviderOptions {
@@ -115,6 +124,10 @@ export function createAppJwtProvider(options: AppJwtProviderOptions): AppJwtProv
   };
 
   return {
+    clear(): void {
+      cachedJwt = null;
+      cachedUntilMs = 0;
+    },
     async get(): Promise<string> {
       const nowMs = now();
       if (cachedJwt !== null && nowMs < cachedUntilMs) return cachedJwt;
@@ -160,11 +173,14 @@ export interface InstallationIdProviderOptions {
   jwtProvider: AppJwtProvider;
   fetchImpl?: typeof fetch;
   now?: Now;
+  /** Test seam for the bounded GitHub fetch (§11.3). */
+  limits?: FetchLimits;
 }
 
 export function createInstallationIdProvider(options: InstallationIdProviderOptions): InstallationIdProvider {
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
+  const limits = options.limits ?? {};
   let cached: { id: number; untilMs: number } | null = null;
 
   const clear = (): void => {
@@ -178,26 +194,32 @@ export function createInstallationIdProvider(options: InstallationIdProviderOpti
       if (cached !== null && nowMs < cached.untilMs) return cached.id;
 
       const jwt = await options.jwtProvider.get();
-      let response: Response;
+      let response: LimitedFetchResponse;
       try {
-        response = await fetchImpl(`${GITHUB_API}/orgs/${encodeURIComponent(options.org)}/installation`, {
-          method: "GET",
-          headers: appHeaders(jwt),
-          redirect: "manual",
-        });
-      } catch {
-        throw new AppAuthError("upstream_error", null);
+        response = await fetchLimited(
+          fetchImpl,
+          `${GITHUB_API}/orgs/${encodeURIComponent(options.org)}/installation`,
+          { method: "GET", headers: appHeaders(jwt) },
+          { ...limits, keepBody: (status) => status === 200 },
+        );
+      } catch (error) {
+        // Network failure, timeout or oversized body before/after headers.
+        const status = error instanceof LimitedFetchError ? error.responseStatus : null;
+        throw new AppAuthError("upstream_error", status);
       }
 
       if (response.status !== 200) {
         // §7.2.4: 401/404 invalidate the cached id; the client gets 502.
-        if (response.status === 401 || response.status === 404) clear();
+        if (response.status === 401 || response.status === 404) {
+          clear();
+          if (response.status === 401) options.jwtProvider.clear();
+        }
         throw new AppAuthError("upstream_error", response.status);
       }
 
       let body: unknown;
       try {
-        body = await response.json();
+        body = parseJsonBody(response.body);
       } catch {
         throw new AppAuthError("upstream_error", response.status);
       }
@@ -238,6 +260,8 @@ export interface MintInstallationTokenOptions {
   jwtProvider: AppJwtProvider;
   fetchImpl?: typeof fetch;
   now?: Now;
+  /** Test seam for the bounded GitHub fetch (§11.3). */
+  limits?: FetchLimits;
   /**
    * Called once per failed best-effort revoke of a token that will never be
    * returned. The caller writes the separate §13.2 audit event; the mint's own
@@ -261,6 +285,7 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
   if (!isLeastPrivilegePermissions(options.permissions)) throw new AppAuthError("internal_error");
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
+  const limits = options.limits ?? {};
   const jwt = await options.jwtProvider.get();
   const url = `${GITHUB_API}/app/installations/${options.installationId}/access_tokens`;
   const requestBody = JSON.stringify({ permissions: options.permissions });
@@ -269,7 +294,7 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
   // stay alive. The revoke is best effort: its failure is reported through
   // onRevokeFailure and never changes the outcome of the mint.
   const revokeBestEffort = async (token: string): Promise<void> => {
-    const outcome = await revokeInstallationToken(token, fetchImpl);
+    const outcome = await revokeInstallationToken(token, fetchImpl, limits);
     if (outcome.ok) return;
     try {
       options.onRevokeFailure?.(outcome);
@@ -280,23 +305,33 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
 
   let lastStatus: number | null = null;
   for (let attempt = 0; attempt < MINT_ATTEMPTS; attempt++) {
-    let response: Response;
+    let response: LimitedFetchResponse;
     try {
-      response = await fetchImpl(url, {
-        method: "POST",
-        headers: { ...appHeaders(jwt), "Content-Type": "application/json" },
-        body: requestBody,
-        redirect: "manual",
-      });
-    } catch {
-      throw new AppAuthError("upstream_error", null);
+      response = await fetchLimited(
+        fetchImpl,
+        url,
+        {
+          method: "POST",
+          headers: { ...appHeaders(jwt), "Content-Type": "application/json" },
+          body: requestBody,
+        },
+        { ...limits, keepBody: (status) => status === 201 },
+      );
+    } catch (error) {
+      const status = error instanceof LimitedFetchError ? error.responseStatus : null;
+      throw new AppAuthError("upstream_error", status);
     }
     lastStatus = response.status;
-    if (response.status !== 201) throw new AppAuthError("upstream_error", response.status);
+    if (response.status !== 201) {
+      // 401 rejects the JWT itself; 404 means the cached installation id is
+      // gone. Both invalidate the module-level credential cache.
+      if (response.status === 401 || response.status === 404) options.jwtProvider.clear();
+      throw new AppAuthError("upstream_error", response.status);
+    }
 
     let body: unknown;
     try {
-      body = await response.json();
+      body = parseJsonBody(response.body);
     } catch {
       throw new AppAuthError("upstream_error", response.status);
     }
@@ -337,17 +372,22 @@ export interface RevokeOutcome {
 export async function revokeInstallationToken(
   token: string,
   fetchImpl: typeof fetch = fetch,
+  limits: FetchLimits = {},
 ): Promise<RevokeOutcome> {
   try {
-    const response = await fetchImpl(`${GITHUB_API}/installation/token`, {
-      method: "DELETE",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "User-Agent": "fah-proxy",
+    const response = await fetchLimited(
+      fetchImpl,
+      `${GITHUB_API}/installation/token`,
+      {
+        method: "DELETE",
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "User-Agent": "fah-proxy",
+        },
       },
-      redirect: "manual",
-    });
+      { ...limits, keepBody: () => false },
+    );
     return { ok: response.status === 204, upstreamStatus: response.status };
   } catch {
     return { ok: false, upstreamStatus: null };
@@ -387,6 +427,8 @@ export interface InstallationTokenProviderOptions {
   jwtProvider: AppJwtProvider;
   fetchImpl?: typeof fetch;
   now?: Now;
+  /** Test seam for the bounded GitHub fetch (§11.3). */
+  limits?: FetchLimits;
   /**
    * Called once per failed revoke. The caller writes the separate §13.2 audit
    * event (reason `token_revoke_failed`, upstream_status from the outcome);
@@ -409,6 +451,7 @@ export function createInstallationTokenProvider(
 ): InstallationTokenProvider {
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
+  const limits = options.limits ?? {};
   const tokens = new Map<string, MintedInstallationToken>();
   // One mint per permission set at a time: concurrent get() calls share the
   // promise, so a token can never be overwritten in `tokens` and leaked.
@@ -438,7 +481,7 @@ export function createInstallationTokenProvider(
         // Drop first: exactly one revoke per token, even across repeated
         // dispose() calls or a throwing callback.
         tokens.delete(cacheKey);
-        const outcome = await revokeInstallationToken(minted.token, fetchImpl);
+        const outcome = await revokeInstallationToken(minted.token, fetchImpl, limits);
         outcomes.push(outcome);
         if (!outcome.ok) {
           try {
@@ -472,14 +515,25 @@ export function createInstallationTokenProvider(
 
       const minting = (async (): Promise<MintedInstallationToken> => {
         const installationId = await options.installationIdProvider.get();
-        return mintInstallationToken({
-          installationId,
-          permissions,
-          jwtProvider: options.jwtProvider,
-          fetchImpl,
-          now,
-          onRevokeFailure: options.onRevokeFailure,
-        });
+        try {
+          return await mintInstallationToken({
+            installationId,
+            permissions,
+            jwtProvider: options.jwtProvider,
+            fetchImpl,
+            now,
+            limits,
+            onRevokeFailure: options.onRevokeFailure,
+          });
+        } catch (error) {
+          // A 401 rejects the JWT and a 404 means the installation id is gone;
+          // both are cleared so the next request re-resolves from GitHub.
+          if (error instanceof AppAuthError && (error.upstreamStatus === 401 || error.upstreamStatus === 404)) {
+            if (error.upstreamStatus === 401) options.jwtProvider.clear();
+            options.installationIdProvider.clear();
+          }
+          throw error;
+        }
       })();
       inFlight.set(cacheKey, minting);
       try {

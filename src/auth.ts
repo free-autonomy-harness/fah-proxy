@@ -3,6 +3,12 @@
 // active/admin. No caching, no token storage, no token in query/cookie.
 
 import type { Config } from "./config";
+import {
+  fetchLimited,
+  parseJsonBody,
+  type FetchLimits,
+  type LimitedFetchResponse,
+} from "./limited-fetch";
 
 export const GITHUB_API = "https://api.github.com";
 
@@ -61,13 +67,32 @@ function upstreamHeaders(token: string): Record<string, string> {
   };
 }
 
-async function githubGet(url: string, token: string, fetchImpl: typeof fetch): Promise<Response | null> {
+/** Optional test seams for the bounded auth fetch (§11.3). */
+export type AuthFetchLimits = FetchLimits;
+
+/**
+ * One auth GET with the §11.3 limits (manual redirects, 10 s timeout, 1 MiB
+ * body cap). Any transport/limit failure is a null result, which every caller
+ * maps to its documented deny (401 for /user, 403 for org checks).
+ */
+async function githubGet(
+  url: string,
+  token: string,
+  fetchImpl: typeof fetch,
+  limits: AuthFetchLimits,
+  bodyStatus?: number,
+): Promise<LimitedFetchResponse | null> {
   try {
-    return await fetchImpl(url, {
-      method: "GET",
-      headers: upstreamHeaders(token),
-      redirect: "manual",
-    });
+    return await fetchLimited(
+      fetchImpl,
+      url,
+      { method: "GET", headers: upstreamHeaders(token) },
+      {
+        ...(limits.timeoutMs !== undefined ? { timeoutMs: limits.timeoutMs } : {}),
+        ...(limits.maxBytes !== undefined ? { maxBytes: limits.maxBytes } : {}),
+        keepBody: (status) => bodyStatus === undefined || status === bodyStatus,
+      },
+    );
   } catch {
     return null;
   }
@@ -87,15 +112,20 @@ interface UserCheck {
 
 type UserCheckResult = UserCheck | { ok: false; failure: AuthResult };
 
-async function checkUser(token: string, ownerUserId: number, fetchImpl: typeof fetch): Promise<UserCheckResult> {
-  const response = await githubGet(`${GITHUB_API}/user`, token, fetchImpl);
+async function checkUser(
+  token: string,
+  ownerUserId: number,
+  fetchImpl: typeof fetch,
+  limits: AuthFetchLimits,
+): Promise<UserCheckResult> {
+  const response = await githubGet(`${GITHUB_API}/user`, token, fetchImpl, limits, 200);
   if (response === null || response.status !== 200) return { ok: false, failure: reject(401, "unauthorized", "unauthenticated") };
   if (!isJsonContentType(response.headers.get("content-type"))) {
     return { ok: false, failure: reject(401, "unauthorized", "unauthenticated") };
   }
   let body: unknown;
   try {
-    body = await response.json();
+    body = parseJsonBody(response.body);
   } catch {
     return { ok: false, failure: reject(401, "unauthorized", "unauthenticated") };
   }
@@ -134,20 +164,22 @@ async function checkOrgAdmin(
   login: string,
   token: string,
   fetchImpl: typeof fetch,
+  limits: AuthFetchLimits,
 ): Promise<AuthResult | null> {
   const memberUrl = `${GITHUB_API}/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(login)}`;
-  const member = await githubGet(memberUrl, token, fetchImpl);
+  // A 204 has no body to read; anything else is denied without buffering it.
+  const member = await githubGet(memberUrl, token, fetchImpl, limits, 204);
   // Only 204 is a member; redirects (manual) are never followed and are a deny.
   if (member === null || member.status !== 204) return reject(403, "forbidden", "not_org_admin");
 
   const membershipUrl = `${GITHUB_API}/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(login)}`;
-  const membership = await githubGet(membershipUrl, token, fetchImpl);
+  const membership = await githubGet(membershipUrl, token, fetchImpl, limits, 200);
   if (membership === null || membership.status !== 200) {
     return reject(403, "forbidden", "not_org_admin");
   }
   let body: unknown;
   try {
-    body = await membership.json();
+    body = parseJsonBody(membership.body);
   } catch {
     return reject(403, "forbidden", "not_org_admin");
   }
@@ -163,6 +195,7 @@ export async function authenticate(
   request: Request,
   config: Config,
   fetchImpl: typeof fetch = fetch,
+  limits: AuthFetchLimits = {},
 ): Promise<AuthResult> {
   const url = new URL(request.url);
   for (const param of QUERY_TOKEN_PARAMS) {
@@ -174,11 +207,11 @@ export async function authenticate(
   const parsed = parseBearerToken(request.headers);
   if (!parsed.ok) return parsed.result;
 
-  const user = await checkUser(parsed.token, config.ownerUserId, fetchImpl);
+  const user = await checkUser(parsed.token, config.ownerUserId, fetchImpl, limits);
   if (!user.ok) return user.failure;
   if (!scopesAllowed(user.scopes)) return reject(403, "forbidden", "insufficient_scopes");
 
-  const orgFailure = await checkOrgAdmin(config.githubOrg, user.user.login, parsed.token, fetchImpl);
+  const orgFailure = await checkOrgAdmin(config.githubOrg, user.user.login, parsed.token, fetchImpl, limits);
   if (orgFailure !== null) return orgFailure;
 
   return { ok: true, user: user.user };

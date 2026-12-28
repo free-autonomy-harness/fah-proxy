@@ -256,7 +256,7 @@ export function parsePemPrivateKey(pem: string): AppPrivateKey | null {
 // Parsing.
 // ---------------------------------------------------------------------------
 
-function isValidOrigin(value: string): boolean {
+export function isValidOrigin(value: string): boolean {
   if (value.length === 0 || value.length > 200) return false;
   let url: URL;
   try {

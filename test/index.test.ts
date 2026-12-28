@@ -92,6 +92,44 @@ describe("fail-closed config (§4.2)", () => {
     const response = await handleRequest(request("/health"), { OWNER_USER_ID: "0" });
     expect(response.status).toBe(200);
   });
+
+  it("keeps ACAO for the exact allowed origin on 503 config_invalid and drops it for others", async () => {
+    // A valid ALLOWED_ORIGIN with another field invalid still grants the exact
+    // allowed origin its ACAO on the fail-closed 503 (§11.2).
+    const env = validEnv({ OWNER_USER_ID: undefined });
+    const allowed = await handleRequest(request("/v1/whoami", { headers: { Origin: TEST_ORIGIN } }), env);
+    expect(allowed.status).toBe(503);
+    expect(allowed.headers.get("Access-Control-Allow-Origin")).toBe(TEST_ORIGIN);
+
+    const foreign = await handleRequest(request("/v1/whoami", { headers: { Origin: "https://evil.example" } }), env);
+    expect(foreign.status).toBe(503);
+    expect(foreign.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    const noOrigin = await handleRequest(request("/v1/whoami"), env);
+    expect(noOrigin.status).toBe(503);
+    expect(noOrigin.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    // An invalid ALLOWED_ORIGIN never produces ACAO, even for its own string.
+    const invalidOrigin = validEnv({ ALLOWED_ORIGIN: "http://console.example.com" });
+    const response = await handleRequest(
+      request("/v1/whoami", { headers: { Origin: "http://console.example.com" } }),
+      invalidOrigin,
+    );
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+
+  it("keeps ACAO for the exact allowed origin when RATE_LIMITER is missing", async () => {
+    const env = validEnv({ RATE_LIMITER: undefined });
+    const allowed = await handleRequest(request("/v1/whoami", { headers: { Origin: TEST_ORIGIN } }), env);
+    expect(allowed.status).toBe(503);
+    expect(((await allowed.json()) as { error: string }).error).toBe("config_invalid");
+    expect(allowed.headers.get("Access-Control-Allow-Origin")).toBe(TEST_ORIGIN);
+
+    const foreign = await handleRequest(request("/v1/whoami", { headers: { Origin: "https://evil.example" } }), env);
+    expect(foreign.status).toBe(503);
+    expect(foreign.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
 });
 
 describe("CORS through the Worker (§11.2)", () => {

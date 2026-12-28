@@ -11,18 +11,18 @@
 // exact downscoped permissions of the route and revoked in `finally`; a
 // failed revoke is its own audit event and never changes the response.
 
+import { appCredentialStore, type AppCredentialStore } from "./app-credentials";
 import { AuditRecord, policyHash } from "./audit";
 import { authenticate } from "./auth";
-import { parseConfig, type Config, type Env } from "./config";
+import { isValidOrigin, parseConfig, type Config, type Env } from "./config";
 import { evaluateCors } from "./cors";
 import { errorStatus, reasonFor, type AuditReason, type ErrorCode } from "./errors";
 import {
   AppAuthError,
-  createAppJwtProvider,
-  createInstallationIdProvider,
   createInstallationTokenProvider,
   type RevokeOutcome,
 } from "./github-app";
+import type { FetchLimits } from "./limited-fetch";
 import { checkName } from "./names";
 import { capabilityForRoute, permissionsForCapability, type RouteCapability } from "./permissions";
 import type { PolicyConfig } from "./policy";
@@ -40,6 +40,11 @@ export interface HandlerDeps {
   fetchImpl?: typeof fetch;
   /** Test seam for the in-memory public-key cache; defaults to the isolate cache. */
   publicKeyCache?: PublicKeyCache;
+  /** Test seam for the per-isolate App JWT / installation-id cache. */
+  appCredentials?: AppCredentialStore;
+  /** Test seams for the bounded auth/App GitHub fetches (§11.3). */
+  authFetchLimits?: FetchLimits;
+  appFetchLimits?: FetchLimits;
 }
 
 interface ExtraHeaders {
@@ -185,19 +190,22 @@ async function runAppRoute(
   config: Config,
   fetchImpl: typeof fetch,
   cache: PublicKeyCache,
+  credentials: AppCredentialStore,
+  appFetchLimits: FetchLimits,
   requestId: string,
   corsHeaders: ExtraHeaders,
   sealed: SealedPayload | undefined,
   audit: AuditRecord,
 ): Promise<Response> {
-  const jwtProvider = createAppJwtProvider({
+  // §7.1/§7.2: the JWT (8-minute reuse) and the installation id (1-hour
+  // cache) are isolate-scoped, not per-request. The installation token
+  // holder below stays per-request and is revoked in `finally`.
+  const { jwtProvider, installIdProvider } = credentials.get({
     appId: config.githubAppId,
-    privateKeyPkcs8: config.appPrivateKey.pkcs8,
-  });
-  const installationIdProvider = createInstallationIdProvider({
     org: config.githubOrg,
-    jwtProvider,
+    privateKeyPkcs8: config.appPrivateKey.pkcs8,
     fetchImpl,
+    limits: appFetchLimits,
   });
 
   // Known once the response is decided; the revoke records are emitted in the
@@ -207,9 +215,10 @@ async function runAppRoute(
   // the outcomes so the separate audit record always carries the final status.
   const revokeFailures: RevokeOutcome[] = [];
   const tokenProvider = createInstallationTokenProvider({
-    installationIdProvider,
+    installationIdProvider: installIdProvider,
     jwtProvider,
     fetchImpl,
+    limits: appFetchLimits,
     onRevokeFailure: (outcome) => revokeFailures.push(outcome),
   });
 
@@ -247,6 +256,11 @@ async function runAppRoute(
     clientStatus = response.status;
     return response;
   } catch (error) {
+    // Any App-auth or mint failure invalidates the cached JWT/installation id
+    // (401/404, rejected JWT, malformed installation response, network error):
+    // the next request must re-resolve from GitHub instead of reusing stale
+    // credentials. Installation tokens were already disposed in `finally`.
+    credentials.invalidate(jwtProvider, installIdProvider);
     let response: Response;
     if (error instanceof AppAuthError) {
       audit.setUpstreamStatus(error.upstreamStatus);
@@ -284,6 +298,9 @@ async function dispatchRequest(
 ): Promise<Response> {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const cache = deps.publicKeyCache ?? publicKeyCache;
+  const credentials = deps.appCredentials ?? appCredentialStore;
+  const authFetchLimits = deps.authFetchLimits ?? {};
+  const appFetchLimits = deps.appFetchLimits ?? {};
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
 
@@ -298,23 +315,34 @@ async function dispatchRequest(
     return errorResponse(audit, "not_found", "not_found", requestId);
   }
 
+  // §11.2: an allowed Origin gets ACAO on every response, including 4xx/5xx
+  // produced before the CORS phase. A foreign Origin never gets it. While the
+  // config is invalid the exact ALLOWED_ORIGIN may still be valid (another
+  // field failed, or RATE_LIMITER is unbound): that exact origin gets ACAO on
+  // the fail-closed 503 too; an invalid ALLOWED_ORIGIN never does (§4.2).
+  const configuredOrigin =
+    typeof env.ALLOWED_ORIGIN === "string" && isValidOrigin(env.ALLOWED_ORIGIN) ? env.ALLOWED_ORIGIN : null;
+  const originCorsHeadersFor = (allowedOrigin: string | null): ExtraHeaders => {
+    const origin = request.headers.get("origin");
+    return allowedOrigin !== null && origin !== null && origin === allowedOrigin
+      ? { "Access-Control-Allow-Origin": allowedOrigin }
+      : {};
+  };
+
   const parsed = parseConfig(env);
-  if (!parsed.ok) return errorResponse(audit, "config_invalid", "config_invalid", requestId);
+  if (!parsed.ok) {
+    return errorResponse(audit, "config_invalid", "config_invalid", requestId, originCorsHeadersFor(configuredOrigin));
+  }
   const config = parsed.config;
   audit.setOrg(config.githubOrg);
 
-  const limiter = env.RATE_LIMITER;
-  if (limiter === undefined) return errorResponse(audit, "config_invalid", "config_invalid", requestId);
-  const rateEnv = { RATE_LIMITER: limiter, DEPLOYMENT_SALT: config.deploymentSalt };
+  const originCorsHeaders = (): ExtraHeaders => originCorsHeadersFor(config.allowedOrigin);
 
-  // §11.2: an allowed Origin gets ACAO on every response, including 4xx/5xx
-  // produced before the CORS phase. A foreign Origin never gets it.
-  const originCorsHeaders = (): ExtraHeaders => {
-    const origin = request.headers.get("origin");
-    return origin !== null && origin === config.allowedOrigin
-      ? { "Access-Control-Allow-Origin": config.allowedOrigin }
-      : {};
-  };
+  const limiter = env.RATE_LIMITER;
+  if (limiter === undefined) {
+    return errorResponse(audit, "config_invalid", "config_invalid", requestId, originCorsHeaders());
+  }
+  const rateEnv = { RATE_LIMITER: limiter, DEPLOYMENT_SALT: config.deploymentSalt };
 
   // Phase 1: common increment + auth bucket check, before CORS/auth/upstream.
   let preAuth: RateDecision;
@@ -362,7 +390,7 @@ async function dispatchRequest(
   }
   const corsHeaders = cors.headers;
 
-  const auth = await authenticate(request, config, fetchImpl);
+  const auth = await authenticate(request, config, fetchImpl, authFetchLimits);
   if (!auth.ok) {
     await settleQuietly("auth");
     const extra: ExtraHeaders = { ...corsHeaders };
@@ -429,7 +457,19 @@ async function dispatchRequest(
     sealed = parsedPayload.payload;
   }
 
-  return runAppRoute(matched, capability, config, fetchImpl, cache, requestId, corsHeaders, sealed, audit);
+  return runAppRoute(
+    matched,
+    capability,
+    config,
+    fetchImpl,
+    cache,
+    credentials,
+    appFetchLimits,
+    requestId,
+    corsHeaders,
+    sealed,
+    audit,
+  );
 }
 
 export async function handleRequest(request: Request, env: Env, deps: HandlerDeps = {}): Promise<Response> {
