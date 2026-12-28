@@ -5,9 +5,9 @@ Owner-only serverless proxy for org-level GitHub Actions variables and secrets:
 `https://api.github.com` with a minimal GitHub App installation token. v1 is
 read-only by default and never sees secret plaintext (sealed box in the browser).
 
-This repository is the `fah-proxy` leaf (PROXY_V1). **PR1 is the Worker auth
-shell**: fail-closed config, CORS, Durable Object rate limiting, Bearer
-owner+org-admin authentication, and exactly two routes:
+This repository is the `fah-proxy` leaf (PROXY_V1). **PR1 was the Worker auth
+shell**: fail-closed config, CORS, Durable Object rate limiting and Bearer
+owner+org-admin authentication. The route surface after PR3c is:
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
@@ -24,7 +24,7 @@ Everything else answers `404 not_found` (after the earlier phases), and every
 route except `/health` answers `503 config_invalid` until the configuration is
 complete. Upstream calls are limited to GitHub's own API origin: `GET /user`
 and the org membership checks that authenticate the caller, plus the Actions
-read endpoints above through a downscoped installation token.
+read and sealed-write endpoints above through a downscoped installation token.
 
 **PR2 adds the GitHub App credential layer** (stacked on PR1; no public route
 changes): RS256 App JWT without `aud` (§7.1), server-side installation id
@@ -82,7 +82,7 @@ wrangler.toml      non-secret vars with PLACEHOLDERS + DO binding/migration
 
 ## Local development
 
-Requires Node >= 20.
+Requires Node >= 22.19 (matches vitest/wrangler engines in the lockfile).
 
 ```sh
 npm ci
