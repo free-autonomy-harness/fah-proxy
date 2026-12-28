@@ -207,11 +207,16 @@ async function callLimiter(
   });
   if (!response.ok) throw new Error("rate limiter unavailable");
   const decision = (await response.json()) as Partial<RateDecision> | null;
+  // Fail closed on a malformed DO answer: a non-finite, fractional or
+  // non-positive retryAfter would otherwise be echoed as a bogus
+  // `Retry-After` header on a 429 (§10.3, §12).
   if (
     decision === null ||
     typeof decision !== "object" ||
     typeof decision.allowed !== "boolean" ||
-    typeof decision.retryAfter !== "number"
+    typeof decision.retryAfter !== "number" ||
+    !Number.isSafeInteger(decision.retryAfter) ||
+    decision.retryAfter < 1
   ) {
     throw new Error("rate limiter returned an invalid decision");
   }

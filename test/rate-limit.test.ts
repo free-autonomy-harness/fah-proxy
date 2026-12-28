@@ -200,6 +200,33 @@ describe("rate limit through the Worker (§11.1, §12)", () => {
     expect(world.ops.filter((op) => op.bucket === "write")).toHaveLength(2);
   });
 
+  it("fails closed to 500 when the DO answers a malformed decision", async () => {
+    const github = createGithubFetch();
+    const badDecisions: unknown[] = [
+      { allowed: false, retryAfter: -5 },
+      { allowed: false, retryAfter: 0 },
+      { allowed: false, retryAfter: 1.5 },
+      { allowed: false, retryAfter: "5" },
+      { allowed: false },
+      null,
+    ];
+    for (const decision of badDecisions) {
+      const env = validEnv({
+        RATE_LIMITER: {
+          idFromName: () => "malformed",
+          get: () => ({
+            fetch: async () => new Response(JSON.stringify(decision), { status: 200 }),
+          }),
+        },
+      });
+      const response = await handleRequest(bearerRequest(), env, { fetchImpl: github.fetchImpl });
+      expect(response.status).toBe(500);
+      expect(response.headers.get("Retry-After")).toBeNull();
+      expect(await response.json()).toMatchObject({ error: "internal_error" });
+      expect((response.headers.get("Content-Type") ?? "")).toContain("application/json");
+    }
+  });
+
   it("does not consume the limit for /health (DO is never contacted)", async () => {
     const env = validEnv({
       RATE_LIMITER: {
