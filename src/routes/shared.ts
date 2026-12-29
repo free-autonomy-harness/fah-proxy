@@ -145,7 +145,7 @@ export function decodeJson(response: UpstreamResponse): DecodedJson {
   try {
     return { ok: true, value: parseUpstreamJson(response.body) };
   } catch {
-    return { ok: false, result: upstreamErrorResult() };
+    return { ok: false, result: upstreamErrorResult({ upstreamStatus: response.status }) };
   }
 }
 
