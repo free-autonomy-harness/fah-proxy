@@ -133,6 +133,25 @@ describe("timeout and transport errors (§11.3, §11.4)", () => {
     });
   });
 
+  it("aborts a body stream that never yields another chunk", async () => {
+    // A fetch implementation whose body ignores the abort signal: the timeout
+    // must still settle the request instead of hanging on reader.read().
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      pull() {
+        return new Promise<void>(() => {});
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const { fetchImpl } = scriptedFetch(() => new Response(stalled, { status: 200 }));
+    await expect(
+      fetchUpstream(fetchImpl, { method: "GET", path: "/user", token: "t", timeoutMs: 10 }),
+    ).rejects.toMatchObject({ code: "timeout" });
+    expect(cancelled).toBe(true);
+  });
+
   it("maps a network failure to its own code", async () => {
     const failing = (async () => {
       throw new TypeError("network down");

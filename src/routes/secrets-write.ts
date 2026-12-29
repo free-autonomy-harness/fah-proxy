@@ -205,8 +205,16 @@ export async function handleSecretDelete(deps: RouteDeps, rawName: string): Prom
     existed = true;
   }
 
+  // Once the pre-GET decided existence, every DELETE outcome keeps that fact
+  // in the audit event (§13.2: resource_existed is set for DELETE secret
+  // from the pre-GET), including failures of the DELETE call itself.
+  const withExisted = (result: RouteResult): RouteResult => {
+    if (result.kind !== "error") return result;
+    return { ...result, audit: { ...(result.audit ?? {}), resourceExisted: existed } };
+  };
+
   const deleted = await requestUpstream(deps, "DELETE", path);
-  if (!deleted.ok) return deleted.result;
+  if (!deleted.ok) return withExisted(deleted.result);
 
   if (deleted.response.status === 204) {
     return emptyResult(204, { upstreamStatus: deleted.response.status, resourceExisted: existed });
@@ -223,5 +231,5 @@ export async function handleSecretDelete(deps: RouteDeps, rawName: string): Prom
     return emptyResult(204, { upstreamStatus: deleted.response.status, resourceExisted: false });
   }
   const failure = mapUpstreamFailure(deleted.response);
-  return failure ?? upstreamErrorResult({ upstreamStatus: deleted.response.status });
+  return withExisted(failure ?? upstreamErrorResult({ upstreamStatus: deleted.response.status }));
 }

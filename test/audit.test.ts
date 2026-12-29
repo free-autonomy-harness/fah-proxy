@@ -595,6 +595,47 @@ describe("audit events through the Worker (§13.2)", () => {
     expect(event.upstream_status).toBe(404);
   });
 
+  it("records resource_existed=true when DELETE fails after a 200 pre-GET", async () => {
+    for (const [label, onDelete] of [
+      ["upstream 500", () => jsonResponse({ message: "boom" }, 500)],
+      ["upstream 429", () => jsonResponse({ message: "slow" }, 429, { "Retry-After": "5" })],
+      ["network error", () => { throw new Error("network down"); }],
+    ] as const) {
+      const github = createGithubFetch({
+        upstream: (url, init) => {
+          if (url.pathname !== SECRET_PATH) return jsonResponse({ message: "not found" }, 404);
+          if (init?.method === "DELETE") return onDelete();
+          return jsonResponse({ name: "NVIDIA_API_KEY_1" });
+        },
+      });
+      const { event, response } = await oneEvent(() =>
+        handleRequest(bearerRequest(SECRET_ROUTE, TEST_TOKEN, { method: "DELETE" }), testEnv({ PROXY_READ_ONLY: "false" }), {
+          fetchImpl: github.fetchImpl,
+        }),
+      );
+      const expectedStatus = label === "upstream 429" ? 503 : 502;
+      expect(response.status, label).toBe(expectedStatus);
+      expect(event.reason, label).toBe(label === "upstream 429" ? "upstream_rate_limited" : "upstream_error");
+      expect(event.resource_existed, label).toBe(true);
+      expectSchema(event);
+    }
+  });
+
+  it("records resource_existed=false when DELETE fails after a 404 pre-GET", async () => {
+    const github = createGithubFetch({
+      upstream: (_url, init) =>
+        init?.method === "DELETE" ? jsonResponse({ message: "boom" }, 500) : jsonResponse({ message: "not found" }, 404),
+    });
+    const { event, response } = await oneEvent(() =>
+      handleRequest(bearerRequest(SECRET_ROUTE, TEST_TOKEN, { method: "DELETE" }), testEnv({ PROXY_READ_ONLY: "false" }), {
+        fetchImpl: github.fetchImpl,
+      }),
+    );
+    expect(response.status).toBe(502);
+    expect(event.reason).toBe("upstream_error");
+    expect(event.resource_existed).toBe(false);
+  });
+
   it("writes a separate token_revoke_failed event without changing the response", async () => {
     const github = createGithubFetch({
       revoke: () => jsonResponse({ message: "boom" }, 500),
