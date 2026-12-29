@@ -63,10 +63,37 @@ export function upstreamUrl(path: string): string {
   return `${GITHUB_API}${path}`;
 }
 
+/**
+ * One body read that also settles when `signal` aborts. A fetch
+ * implementation is expected to error its body on abort, but the timeout must
+ * not depend on that: a stalled stream holds the request forever otherwise.
+ */
+async function readChunkWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal | undefined,
+) {
+  const read = reader.read();
+  if (signal === undefined) return read;
+  read.catch(() => {});
+  if (signal.aborted) throw new UpstreamError("timeout");
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new UpstreamError("timeout"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  aborted.catch(() => {});
+  try {
+    return await Promise.race([read, aborted]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Reads a response body while enforcing `maxBytes`; never buffers more. */
 export async function readLimitedBody(
   response: Response,
   maxBytes: number = UPSTREAM_MAX_RESPONSE_BYTES,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   if (response.body === null) return new Uint8Array(0);
   const reader = response.body.getReader();
@@ -75,7 +102,7 @@ export async function readLimitedBody(
   let empty = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunkWithAbort(reader, signal);
       if (done) break;
       if (value === undefined || value.byteLength === 0) {
         if (++empty > UPSTREAM_MAX_EMPTY_CHUNKS) {
@@ -92,7 +119,10 @@ export async function readLimitedBody(
       chunks.push(value);
     }
   } catch (error) {
-    if (error instanceof UpstreamError) throw error;
+    if (error instanceof UpstreamError) {
+      if (error.code === "timeout") reader.cancel().catch(() => {});
+      throw error;
+    }
     throw new UpstreamError("network");
   }
   const out = new Uint8Array(total);
@@ -137,7 +167,7 @@ export async function fetchUpstream(fetchImpl: typeof fetch, request: UpstreamRe
       throw new UpstreamError("too_large");
     }
 
-    const body = await readLimitedBody(response, UPSTREAM_MAX_RESPONSE_BYTES);
+    const body = await readLimitedBody(response, UPSTREAM_MAX_RESPONSE_BYTES, controller.signal);
     return { status: response.status, headers: response.headers, body };
   } catch (error) {
     if (error instanceof UpstreamError) {
