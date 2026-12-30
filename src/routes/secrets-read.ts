@@ -9,6 +9,7 @@
 // read (src/routes/secrets-write.ts).
 
 import {
+  UPSTREAM_LIST_MAX_ITEMS,
   collectUpstreamList,
   filterResourceEntries,
   isRecord,
@@ -29,7 +30,11 @@ function parseSecretsPage(body: unknown): UpstreamListPage | null {
   const total = body.total_count;
   if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) return null;
   if (!Array.isArray(body.secrets)) return null;
-  return { totalCount: total, items: body.secrets };
+  // Bound the page before collectUpstreamList spreads it into an array: a
+  // single huge page (fits in 1 MiB) would hit the V8 argument limit with
+  // RangeError -> 500 internal_error instead of the documented
+  // 502 list_truncated. Keeping MAX+1 items is enough to trigger the cap.
+  return { totalCount: total, items: body.secrets.slice(0, UPSTREAM_LIST_MAX_ITEMS + 1) };
 }
 
 export async function handleSecretsList(deps: RouteDeps): Promise<RouteResult> {
