@@ -7,6 +7,7 @@
 
 import { canonicalizeName, checkName } from "../names";
 import {
+  UPSTREAM_LIST_MAX_ITEMS,
   collectUpstreamList,
   decodeJson,
   errorResult,
@@ -30,7 +31,11 @@ function parseVariablesPage(body: unknown): UpstreamListPage | null {
   const total = body.total_count;
   if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0) return null;
   if (!Array.isArray(body.variables)) return null;
-  return { totalCount: total, items: body.variables };
+  // Bound the page before collectUpstreamList spreads it into an array: a
+  // single huge page (fits in 1 MiB) would hit the V8 argument limit with
+  // RangeError -> 500 internal_error instead of the documented
+  // 502 list_truncated. Keeping MAX+1 items is enough to trigger the cap.
+  return { totalCount: total, items: body.variables.slice(0, UPSTREAM_LIST_MAX_ITEMS + 1) };
 }
 
 export async function handleVariablesList(deps: RouteDeps): Promise<RouteResult> {
