@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { authenticate, parseBearerToken, scopesAllowed } from "../src/auth";
+import { UPSTREAM_MAX_RESPONSE_BYTES } from "../src/upstream";
 import {
   TEST_OWNER_ID,
   TEST_OWNER_LOGIN,
@@ -183,5 +184,33 @@ describe("authenticate: org membership (§5.4)", () => {
     const github = createGithubFetch({ membership: () => jsonResponse({ message: "Not Found" }, 404) });
     const result = await authenticate(bearerRequest(), config, github.fetchImpl);
     expect(result).toMatchObject({ ok: false, status: 403, code: "forbidden" });
+  });
+
+  it("rejects oversized /user and /memberships responses (>1 MiB) and passes an AbortSignal", async () => {
+    const oversizedUser = new Response("x".repeat(UPSTREAM_MAX_RESPONSE_BYTES + 1), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    const githubUser = createGithubFetch({ user: () => oversizedUser });
+    expect(await authenticate(bearerRequest(), config, githubUser.fetchImpl)).toMatchObject({
+      ok: false,
+      status: 401,
+      code: "unauthorized",
+      reason: "unauthenticated",
+    });
+    expect(githubUser.calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+
+    const oversizedMembership = new Response("x".repeat(UPSTREAM_MAX_RESPONSE_BYTES + 1), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+    const githubMembership = createGithubFetch({ membership: () => oversizedMembership });
+    expect(await authenticate(bearerRequest(), config, githubMembership.fetchImpl)).toMatchObject({
+      ok: false,
+      status: 403,
+      code: "forbidden",
+      reason: "not_org_admin",
+    });
+    expect(githubMembership.calls[2]?.init?.signal).toBeInstanceOf(AbortSignal);
   });
 });

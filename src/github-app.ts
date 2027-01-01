@@ -14,11 +14,11 @@
 // in-memory request scope (§13.1). Errors carry only a reason and an upstream
 // status - never a response body, header or token fragment.
 
-import { GITHUB_API } from "./auth";
 import {
   isLeastPrivilegePermissions,
   type InstallationPermissions,
 } from "./permissions";
+import { fetchUpstream, parseUpstreamJson, type UpstreamResponse } from "./upstream";
 
 /** Milliseconds clock; injectable for tests. */
 export type Now = () => number;
@@ -60,14 +60,6 @@ function base64UrlFromBytes(bytes: Uint8Array): string {
 
 function base64UrlFromJson(value: unknown): string {
   return base64UrlFromBytes(new TextEncoder().encode(JSON.stringify(value)));
-}
-
-function appHeaders(jwt: string): Record<string, string> {
-  return {
-    Accept: "application/vnd.github+json",
-    Authorization: `Bearer ${jwt}`,
-    "User-Agent": "fah-proxy",
-  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -178,12 +170,12 @@ export function createInstallationIdProvider(options: InstallationIdProviderOpti
       if (cached !== null && nowMs < cached.untilMs) return cached.id;
 
       const jwt = await options.jwtProvider.get();
-      let response: Response;
+      let response: UpstreamResponse;
       try {
-        response = await fetchImpl(`${GITHUB_API}/orgs/${encodeURIComponent(options.org)}/installation`, {
+        response = await fetchUpstream(fetchImpl, {
           method: "GET",
-          headers: appHeaders(jwt),
-          redirect: "manual",
+          path: `/orgs/${encodeURIComponent(options.org)}/installation`,
+          token: jwt,
         });
       } catch {
         throw new AppAuthError("upstream_error", null);
@@ -197,7 +189,7 @@ export function createInstallationIdProvider(options: InstallationIdProviderOpti
 
       let body: unknown;
       try {
-        body = await response.json();
+        body = parseUpstreamJson(response.body);
       } catch {
         throw new AppAuthError("upstream_error", response.status);
       }
@@ -262,7 +254,7 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => Date.now());
   const jwt = await options.jwtProvider.get();
-  const url = `${GITHUB_API}/app/installations/${options.installationId}/access_tokens`;
+  const path = `/app/installations/${options.installationId}/access_tokens`;
   const requestBody = JSON.stringify({ permissions: options.permissions });
 
   // A token that was minted but will never be returned or cached must not
@@ -280,13 +272,14 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
 
   let lastStatus: number | null = null;
   for (let attempt = 0; attempt < MINT_ATTEMPTS; attempt++) {
-    let response: Response;
+    let response: UpstreamResponse;
     try {
-      response = await fetchImpl(url, {
+      response = await fetchUpstream(fetchImpl, {
         method: "POST",
-        headers: { ...appHeaders(jwt), "Content-Type": "application/json" },
+        path,
+        token: jwt,
         body: requestBody,
-        redirect: "manual",
+        contentType: "application/json",
       });
     } catch {
       throw new AppAuthError("upstream_error", null);
@@ -296,7 +289,7 @@ export async function mintInstallationToken(options: MintInstallationTokenOption
 
     let body: unknown;
     try {
-      body = await response.json();
+      body = parseUpstreamJson(response.body);
     } catch {
       throw new AppAuthError("upstream_error", response.status);
     }
@@ -339,14 +332,10 @@ export async function revokeInstallationToken(
   fetchImpl: typeof fetch = fetch,
 ): Promise<RevokeOutcome> {
   try {
-    const response = await fetchImpl(`${GITHUB_API}/installation/token`, {
+    const response = await fetchUpstream(fetchImpl, {
       method: "DELETE",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "User-Agent": "fah-proxy",
-      },
-      redirect: "manual",
+      path: "/installation/token",
+      token,
     });
     return { ok: response.status === 204, upstreamStatus: response.status };
   } catch {
