@@ -17,6 +17,7 @@ import {
   type InstallationPermissions,
 } from "../src/permissions";
 import { jsonResponse } from "./helpers";
+import { UPSTREAM_MAX_RESPONSE_BYTES } from "../src/upstream";
 
 // ---------------------------------------------------------------------------
 // Fixtures: one throwaway RSA keypair per test run (never committed key material).
@@ -832,5 +833,65 @@ describe("no secret leakage (§13.1)", () => {
       .catch((caught: unknown) => caught);
     expect(String(error)).not.toContain("not-a-key");
     expect(String(error)).not.toContain(PKCS8_PEM.split("\n")[1] ?? "impossible");
+  });
+});
+
+describe("bounded reads and timeout signals", () => {
+  it("rejects oversized installation and token responses (>1 MiB)", async () => {
+    const oversized = () =>
+      new Response("x".repeat(UPSTREAM_MAX_RESPONSE_BYTES + 1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const appInstall = createAppFetch({ installation: oversized });
+    const idProvider = createInstallationIdProvider({
+      org: ORG,
+      jwtProvider: jwtProvider(),
+      fetchImpl: appInstall.fetchImpl,
+    });
+    await expect(idProvider.get()).rejects.toMatchObject({ reason: "upstream_error", upstreamStatus: null });
+
+    const oversizedToken = () =>
+      new Response("x".repeat(UPSTREAM_MAX_RESPONSE_BYTES + 1), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      });
+    const appToken = createAppFetch({ mint: oversizedToken });
+    await expect(
+      mintInstallationToken({
+        installationId: 99,
+        permissions: SECRETS_READ,
+        jwtProvider: jwtProvider(),
+        fetchImpl: appToken.fetchImpl,
+      }),
+    ).rejects.toMatchObject({ reason: "upstream_error", upstreamStatus: null });
+  });
+
+  it("passes an AbortSignal on installation, mint, and revoke requests", async () => {
+    const clock = fakeClock();
+    const signals: Array<AbortSignal | undefined> = [];
+    const base = createAppFetch({}, clock);
+    const fetchWithSignal: typeof fetch = async (input, init) => {
+      signals.push(init?.signal ?? undefined);
+      return base.fetchImpl(input, init);
+    };
+    const jwt = jwtProvider({ now: clock.now });
+    const idProvider = createInstallationIdProvider({
+      org: ORG,
+      jwtProvider: jwt,
+      fetchImpl: fetchWithSignal,
+      now: clock.now,
+    });
+    const installationId = await idProvider.get();
+    await mintInstallationToken({
+      installationId,
+      permissions: SECRETS_READ,
+      jwtProvider: jwt,
+      fetchImpl: fetchWithSignal,
+      now: clock.now,
+    });
+    await revokeInstallationToken(TOKEN_CANARY, fetchWithSignal);
+    expect(signals).toHaveLength(3);
+    for (const signal of signals) expect(signal).toBeInstanceOf(AbortSignal);
   });
 });

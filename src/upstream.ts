@@ -7,7 +7,7 @@
 //
 // Errors carry only a short code: never an upstream body, header or token.
 
-import { GITHUB_API } from "./auth";
+export const GITHUB_API = "https://api.github.com";
 
 export const UPSTREAM_TIMEOUT_MS = 10_000;
 export const UPSTREAM_MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -32,8 +32,7 @@ export class UpstreamError extends Error {
 }
 
 export interface UpstreamRequest {
-  /** PR3a only issues "GET"; "PUT"/"DELETE" are forward-declared for PR3b writes. */
-  method: "GET" | "PUT" | "DELETE";
+  method: "GET" | "POST" | "PUT" | "DELETE";
   /** Path on api.github.com, always starting with exactly one "/". */
   path: string;
   /** Installation or user token. Never logged. */

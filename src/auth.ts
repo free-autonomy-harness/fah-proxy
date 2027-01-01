@@ -3,8 +3,9 @@
 // active/admin. No caching, no token storage, no token in query/cookie.
 
 import type { Config } from "./config";
+import { fetchUpstream, GITHUB_API, parseUpstreamJson, type UpstreamResponse } from "./upstream";
 
-export const GITHUB_API = "https://api.github.com";
+export { GITHUB_API };
 
 export const AUTH_REASONS = [
   "invalid_request",
@@ -53,21 +54,9 @@ export function parseBearerToken(headers: Headers): BearerParseResult {
   return { ok: true, token };
 }
 
-function upstreamHeaders(token: string): Record<string, string> {
-  return {
-    Accept: "application/vnd.github+json",
-    Authorization: `Bearer ${token}`,
-    "User-Agent": "fah-proxy",
-  };
-}
-
-async function githubGet(url: string, token: string, fetchImpl: typeof fetch): Promise<Response | null> {
+async function githubGet(path: string, token: string, fetchImpl: typeof fetch): Promise<UpstreamResponse | null> {
   try {
-    return await fetchImpl(url, {
-      method: "GET",
-      headers: upstreamHeaders(token),
-      redirect: "manual",
-    });
+    return await fetchUpstream(fetchImpl, { method: "GET", path, token });
   } catch {
     return null;
   }
@@ -88,14 +77,14 @@ interface UserCheck {
 type UserCheckResult = UserCheck | { ok: false; failure: AuthResult };
 
 async function checkUser(token: string, ownerUserId: number, fetchImpl: typeof fetch): Promise<UserCheckResult> {
-  const response = await githubGet(`${GITHUB_API}/user`, token, fetchImpl);
+  const response = await githubGet("/user", token, fetchImpl);
   if (response === null || response.status !== 200) return { ok: false, failure: reject(401, "unauthorized", "unauthenticated") };
   if (!isJsonContentType(response.headers.get("content-type"))) {
     return { ok: false, failure: reject(401, "unauthorized", "unauthenticated") };
   }
   let body: unknown;
   try {
-    body = await response.json();
+    body = parseUpstreamJson(response.body);
   } catch {
     return { ok: false, failure: reject(401, "unauthorized", "unauthenticated") };
   }
@@ -135,19 +124,19 @@ async function checkOrgAdmin(
   token: string,
   fetchImpl: typeof fetch,
 ): Promise<AuthResult | null> {
-  const memberUrl = `${GITHUB_API}/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(login)}`;
-  const member = await githubGet(memberUrl, token, fetchImpl);
+  const memberPath = `/orgs/${encodeURIComponent(org)}/members/${encodeURIComponent(login)}`;
+  const member = await githubGet(memberPath, token, fetchImpl);
   // Only 204 is a member; redirects (manual) are never followed and are a deny.
   if (member === null || member.status !== 204) return reject(403, "forbidden", "not_org_admin");
 
-  const membershipUrl = `${GITHUB_API}/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(login)}`;
-  const membership = await githubGet(membershipUrl, token, fetchImpl);
+  const membershipPath = `/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(login)}`;
+  const membership = await githubGet(membershipPath, token, fetchImpl);
   if (membership === null || membership.status !== 200) {
     return reject(403, "forbidden", "not_org_admin");
   }
   let body: unknown;
   try {
-    body = await membership.json();
+    body = parseUpstreamJson(membership.body);
   } catch {
     return reject(403, "forbidden", "not_org_admin");
   }
